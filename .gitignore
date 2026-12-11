@@ -1,0 +1,7 @@
+# Acme hackathon data: Lio's rules say it stays inside the team
+data/
+slides/
+# Secrets (Lio token, OpenAI key): never commit
+.env
+__pycache__/
+.venv/
