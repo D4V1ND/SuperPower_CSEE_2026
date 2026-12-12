@@ -177,3 +177,9 @@ def test_app_loads_dotenv_from_the_repo(monkeypatch, tmp_path):
     monkeypatch.setattr("dotenv.load_dotenv", lambda path=None, *a, **k: calls.append(path))
     importlib.reload(m)
     assert calls and calls[0] == m.ROOT / ".env"
+
+
+def test_ui_files_are_revalidated(env):
+    client, _, _ = env
+    r = client.get("/")
+    assert r.headers.get("cache-control") == "no-cache"

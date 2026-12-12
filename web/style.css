@@ -291,7 +291,6 @@ body.drawer-open #plant-empty { left: min(652px, 100vw); padding: 0 32px; }   /*
    After that only two things move in: a pane when the view switches, the detail when a different case opens. */
 @keyframes rise { from { opacity: 0; transform: translateY(12px); } }
 @keyframes settle { from { opacity: 0; transform: translateY(8px); } }
-.top { animation: rise 700ms var(--ease) both; }
 .board-head { animation: rise 700ms var(--ease) 60ms both; }
 .attention { animation: rise 700ms var(--ease) 180ms both; }
 .list { animation: rise 700ms var(--ease) 240ms both; }

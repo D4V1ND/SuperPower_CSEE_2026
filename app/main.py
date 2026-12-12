@@ -57,6 +57,15 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="SuperPower", lifespan=lifespan)
 
+
+@app.middleware("http")
+async def revalidate_ui_files(request: Request, call_next):
+    """The UI is plain files that change under the browser; make it recheck them (ETag) instead of keeping a stale copy."""
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
 # Data pipeline (pipeline.py, radar.py via backend.py): read from data/served.sqlite.
 app.get("/api/radar")(backend.run_out_days)
 app.get("/api/chase")(backend.chase_list)
