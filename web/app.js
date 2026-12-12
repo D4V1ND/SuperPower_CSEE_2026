@@ -740,7 +740,8 @@ function needCard(n) {
   } else if (kind === "question" && (n.questions || []).length) {
     body = (n.questions || []).map(qForm).join("");
   } else if (!e) {
-    body = `<p class="dnote">${esc(n.note || "The agent is waiting on you. Open the case to see why.")}</p>`
+    const raw = String(n.note || "").trim(), why = raw.replace(/^agent \S+ made no progress:\s*/i, "").trim();   // drop the raw agent name; keep what it found
+    body = `<p class="dnote">${why ? `${why !== raw ? "The agent paused: " : ""}${esc(clamp(why, 480))}` : "The agent is waiting on you. Open the case to see why."}</p>`
       + (n.pause_key ? qForm({ qid: n.pause_key, text: "Tell the agent what to do next (or reply 2 to close)" }) : "");
   } else {
     body = `${e?.brief ? `<p class="brief">${esc(clamp(e.brief, 520))}</p>` : ""}
@@ -751,7 +752,11 @@ function needCard(n) {
       ${!n.asked && e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
   }
   if (kind !== "question" && (n.questions || []).length) body += n.questions.map(qForm).join("");   // everything open, on one card
-  if (n.handover) body = `<p class="dnote" style="white-space:pre-line">${esc(n.handover)}</p>` + body;
+  if (n.handover) {   // the headline stays visible; what is known so far folds away so the card stays short
+    const [first, ...rest] = String(n.handover).split("\n");
+    body = `<p class="dnote">${esc(first)}</p>`
+      + (rest.length ? `<details class="known"><summary>What is known so far</summary><p class="dnote">${esc(rest.join("\n").trim())}</p></details>` : "") + body;
+  }
   else if (n.round && n.round <= n.cap) body += `<div class="muted owner">Question ${n.round} of ${n.cap} to people${n.default ? ` · with no reply by ${esc(n.default.due)}: ${esc(n.default.label)}` : ""}</div>`;
   if (n.asked) body += `<div class="muted owner">Emailed to ${esc(n.asked)}: their reply acts on it, or act here</div>`;
   return `<article class="need ${k.tone}" data-case="${esc(n.case_id)}">
