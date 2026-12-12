@@ -1,0 +1,46 @@
+{
+  "templates": {
+    "late_confirmation": [
+      "Zamówienie {order_ref}: brak potwierdzenia",
+      "Nie otrzymaliśmy potwierdzenia zamówienia dla {part_id}, ilość {qty}, z żądaną datą dostawy {requested_date}. Prosimy o potwierdzenie ilości, ceny i daty dostawy do {deadline}."
+    ],
+    "shipment_delay": [
+      "Zamówienie {order_ref}: data dostawy zagrożona",
+      "Nasze dane wskazują {old_date} dla tej pozycji, a Państwa najnowsze dane wskazują {new_date}. Ta część jest potrzebna do {need_date}. Czy mogą Państwo wysłać ją wcześniej lub w dostawach częściowych? Prosimy o odpowiedź z najwcześniejszą datą, do której mogą się Państwo zobowiązać, do {deadline}."
+    ],
+    "price_pushback": [
+      "Zamówienie {order_ref}: cena różni się od uzgodnionych warunków",
+      "Państwa potwierdzenie wskazuje cenę {ordered_price} {currency}. Nasze uzgodnione warunki wskazują cenę {contract_price} {currency}{delta_txt}. Prosimy o potwierdzenie uzgodnionej ceny lub przesłanie podstawy zmiany do {deadline}. Nie możemy zaakceptować zmiany, dopóki kwestia ta nie zostanie wyjaśniona."
+    ],
+    "quantity_query": [
+      "Zamówienie {order_ref}: różnica w ilości",
+      "Państwa potwierdzenie wskazuje ilość {confirmed_qty}; nasze zamówienie wskazuje ilość {qty} dla {part_id}. Prosimy o potwierdzenie zamówionej ilości lub podanie przyczyny różnicy do {deadline}."
+    ],
+    "no_reply_followup": [
+      "Dot.: zamówienie {order_ref}",
+      "Napisaliśmy w dniu {first_sent_date} i nie otrzymaliśmy jeszcze odpowiedzi. Ta część jest potrzebna do {need_date}. Prosimy o odpowiedź do {deadline}, w przeciwnym razie przekażemy sprawę osobie odpowiedzialnej za zakupy."
+    ],
+    "rfq": [
+      "Zapytanie ofertowe: {part_id}",
+      "Prosimy o ofertę na {part_id}: ilość {qty}, dostawa do {need_date}, cena docelowa {target_price} {currency}, {incoterm}. Prosimy o odpowiedź z ceną, terminem realizacji i najwcześniejszą datą dostawy do {deadline}. Jest to zapytanie ofertowe, a nie zamówienie."
+    ],
+    "accept": [
+      "Dot.: zamówienie {order_ref}",
+      "Dziękujemy. Przyjmujemy do wiadomości Państwa potwierdzenie dla {part_id}: {ask}. {note}"
+    ],
+    "counter": [
+      "Dot.: zamówienie {order_ref}",
+      "W odniesieniu do {part_id}: {ask}. Nasze uzgodnione warunki pozostają następujące: {terms}. {note}"
+    ],
+    "clarify": [
+      "Dot.: zamówienie {order_ref}",
+      "W odniesieniu do {part_id}: {ask}. Prosimy o odpowiedź do {deadline}. {note}"
+    ],
+    "thanks_close": [
+      "Dot.: zamówienie {order_ref}",
+      "Dziękujemy, Państwa potwierdzenie dla {part_id} jest zgodne z naszym zamówieniem. Nie są wymagane dalsze działania. {note}"
+    ]
+  },
+  "signature": "Z poważaniem,\n{sender}",
+  "evidence_head": "Dowody:"
+}

@@ -1,0 +1,46 @@
+{
+  "templates": {
+    "late_confirmation": [
+      "订单 {order_ref}：尚未收到确认",
+      "我们尚未收到您对 {part_id}（数量 {qty}，要求交期为 {requested_date}）的订单确认。请于 {deadline} 前确认数量、价格和交货日期。"
+    ],
+    "shipment_delay": [
+      "订单 {order_ref}：交货日期存在风险",
+      "我们的记录显示该订单行的日期为 {old_date}，而您最新提供的数据为 {new_date}。该零件须于 {need_date} 前到货。您能否提前发货或分批交付？请于 {deadline} 前回复您能够承诺的最早日期。"
+    ],
+    "price_pushback": [
+      "订单 {order_ref}：价格与约定条款不符",
+      "您的确认显示价格为 {ordered_price} {currency}。我们约定的条款显示价格为 {contract_price} {currency}{delta_txt}。请于 {deadline} 前确认约定价格，或提供变更依据。在此问题澄清前，我们无法接受该变更。"
+    ],
+    "quantity_query": [
+      "订单 {order_ref}：数量不符",
+      "您的确认显示数量为 {confirmed_qty}；我们的订单显示 {part_id} 的数量为 {qty}。请于 {deadline} 前确认订购数量，或告知我们存在差异的原因。"
+    ],
+    "no_reply_followup": [
+      "回复：订单 {order_ref}",
+      "我们已于 {first_sent_date} 致函，但尚未收到回复。该零件须于 {need_date} 前到货。请于 {deadline} 前回复，否则我们将把此事提交给采购负责人。"
+    ],
+    "rfq": [
+      "询价请求：{part_id}",
+      "我们拟就 {part_id} 询价：数量 {qty}，须于 {need_date} 前交付，目标价格为 {target_price} {currency}，贸易术语为 {incoterm}。请于 {deadline} 前回复价格、交期和最早交货日期。本函为询价请求，并非订单。"
+    ],
+    "accept": [
+      "回复：订单 {order_ref}",
+      "谢谢。我们已知悉您对 {part_id} 的确认：{ask}。{note}"
+    ],
+    "counter": [
+      "回复：订单 {order_ref}",
+      "关于 {part_id}：{ask}。我们约定的条款仍为：{terms}。{note}"
+    ],
+    "clarify": [
+      "回复：订单 {order_ref}",
+      "关于 {part_id}：{ask}。请于 {deadline} 前回复。{note}"
+    ],
+    "thanks_close": [
+      "回复：订单 {order_ref}",
+      "谢谢，您对 {part_id} 的确认与我们的订单一致。无需进一步操作。{note}"
+    ]
+  },
+  "signature": "此致\n敬礼\n{sender}",
+  "evidence_head": "证据："
+}

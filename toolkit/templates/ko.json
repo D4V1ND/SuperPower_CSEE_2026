@@ -1,0 +1,46 @@
+{
+  "templates": {
+    "late_confirmation": [
+      "주문 {order_ref}: 확인서 미수령",
+      "{part_id}, 수량 {qty}, 요청 납기일 {requested_date}에 대한 주문 확인서를 아직 받지 못했습니다. {deadline}까지 수량, 가격 및 납기일을 확인해 주십시오."
+    ],
+    "shipment_delay": [
+      "주문 {order_ref}: 납기일 지연 위험",
+      "당사 기록에는 이 항목의 납기일이 {old_date}로 되어 있으나, 귀사의 최신 데이터에는 {new_date}로 표시되어 있습니다. 이 부품은 {need_date}까지 필요합니다. 더 이른 출하 또는 분할 납품이 가능하십니까? {deadline}까지 확약 가능한 가장 빠른 날짜를 회신해 주십시오."
+    ],
+    "price_pushback": [
+      "주문 {order_ref}: 가격이 합의 조건과 상이함",
+      "귀사의 확인서에는 {ordered_price} {currency}로 표시되어 있습니다. 당사 합의 조건에는 {contract_price} {currency}{delta_txt}로 되어 있습니다. {deadline}까지 합의된 가격을 확인하시거나 변경 근거를 보내 주십시오. 이 사항이 명확해질 때까지는 해당 변경을 수용할 수 없습니다."
+    ],
+    "quantity_query": [
+      "주문 {order_ref}: 수량 상이",
+      "귀사의 확인서에는 수량이 {confirmed_qty}로 표시되어 있으나, 당사 주문서에는 {part_id}의 수량이 {qty}로 되어 있습니다. {deadline}까지 주문 수량을 확인하시거나 차이가 발생한 사유를 알려 주십시오."
+    ],
+    "no_reply_followup": [
+      "Re: 주문 {order_ref}",
+      "당사는 {first_sent_date}에 연락드렸으나 아직 회신을 받지 못했습니다. 이 부품은 {need_date}까지 필요합니다. {deadline}까지 회신해 주십시오. 그렇지 않을 경우 해당 건을 당사 구매 책임자에게 전달하겠습니다."
+    ],
+    "rfq": [
+      "견적 요청: {part_id}",
+      "{part_id}에 대한 견적을 요청드립니다: 수량 {qty}, 납기 {need_date}까지, 목표 가격 {target_price} {currency}, {incoterm}. {deadline}까지 가격, 리드타임 및 최단 납기일을 회신해 주십시오. 본 요청은 견적 요청이며 주문이 아닙니다."
+    ],
+    "accept": [
+      "Re: 주문 {order_ref}",
+      "감사합니다. {part_id}에 대한 귀사의 확인 내용 {ask}을 확인했습니다. {note}"
+    ],
+    "counter": [
+      "Re: 주문 {order_ref}",
+      "{part_id} 관련: {ask}. 당사의 합의 조건은 다음과 같이 유지됩니다: {terms}. {note}"
+    ],
+    "clarify": [
+      "Re: 주문 {order_ref}",
+      "{part_id} 관련: {ask}. {deadline}까지 회신해 주십시오. {note}"
+    ],
+    "thanks_close": [
+      "Re: 주문 {order_ref}",
+      "감사합니다. {part_id}에 대한 귀사의 확인 내용은 당사 주문과 일치합니다. 추가 조치는 필요하지 않습니다. {note}"
+    ]
+  },
+  "signature": "감사합니다.\n{sender}",
+  "evidence_head": "근거:"
+}

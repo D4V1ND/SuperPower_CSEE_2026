@@ -707,4 +707,5 @@ def build(source=DATA / "portal", out=DATA):
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    build()
+    from toolkit import translate_templates   # supplier emails in each Supplier's language
+    translate_templates.main(build(), ai)

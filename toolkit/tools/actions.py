@@ -6,9 +6,11 @@ structured facts; the renderer appends the evidence block. Mail leaves only thro
 from __future__ import annotations
 
 import re
+import json
 import sqlite3
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
@@ -66,7 +68,7 @@ class RfqConditions(BaseModel):
     incoterm: str | None = None
 
 
-# ------------------------------------------------------------------ templates (en, de; en is the fallback)
+# ---------------- templates (en, de built in; other languages from toolkit/templates/<lang>.json; en is the fallback)
 
 T: dict[str, dict[str, tuple[str, str]]] = {
     "late_confirmation": {
@@ -133,6 +135,8 @@ T: dict[str, dict[str, tuple[str, str]]] = {
 SIGNATURE = {"en": "Kind regards,\n{sender}", "de": "Freundliche Grüße\n{sender}"}
 EVIDENCE_HEAD = {"en": "Evidence:", "de": "Nachweise:"}
 ENGLISH_COPY = "--- English version ---"
+TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"   # <lang>.json, written by translate_templates
+LANG_CODE = re.compile(r"[a-z]{2,3}(-[a-z0-9]{2,8})?")
 CHASE_TEMPLATES = ("late_confirmation", "no_reply_followup")
 FINANCIAL_KEYS = ("new_price", "new_unit_price", "ordered_price", "payment_terms", "new_payment_terms", "spend",
                   "total", "new_supplier")
@@ -163,12 +167,25 @@ def _slots(facts: EmailFacts, extra: dict, note: str | None) -> dict:
     return slots
 
 
+def _load_language(lang: str) -> None:
+    """Add toolkit/templates/<lang>.json to T, SIGNATURE and EVIDENCE_HEAD, once per process. No file: English."""
+    if lang in SIGNATURE or not LANG_CODE.fullmatch(lang or "") or not (p := TEMPLATE_DIR / f"{lang}.json").exists():
+        return
+    d = json.loads(p.read_text(encoding="utf-8"))
+    for name, (subject, body) in d["templates"].items():
+        if name in T:
+            T[name][lang] = (subject, body)
+    EVIDENCE_HEAD[lang] = d["evidence_head"]
+    SIGNATURE[lang] = d["signature"]
+
+
 def render(template: str, lang: str, facts: EmailFacts, evidence: list[EvidenceRef], case_id: str, sender: str,
            note: str | None = None, extra: dict | None = None, body_override: str | None = None) -> tuple[str, str, str, list[str]]:
     """Returns (subject, body, lang_used, checks). Evidence block and case token are added here, never by the LLM."""
     checks: list[str] = []
     if template not in T:
         raise ToolError(ErrorCode.INVALID_INPUT, f"unknown template {template}", hint=f"Use one of {sorted(T)}")
+    _load_language(lang)
     used = lang if lang in T[template] else "en"
     if used != lang:
         checks.append(f"language_fallback_en:{lang or 'unknown'}")
