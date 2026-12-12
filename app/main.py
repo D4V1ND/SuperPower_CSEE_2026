@@ -21,14 +21,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-load_dotenv()   # before the imports below read the environment (DATA_ROOT, CLAIMS_DB, OPENAI_API_KEY, SMTP_*)
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")   # before the imports below read the environment (DATA_ROOT, CLAIMS_DB, OPENAI_API_KEY, SMTP_*)
 
 from data_factory import backend
 
@@ -40,7 +39,6 @@ from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
 
 ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT / ".env")  # the agents (OpenAI SDK) and the mail transport read their keys from os.environ
 CLAIMS_DB = data_path("CLAIMS_DB", "data/served.sqlite")
 os.environ.setdefault("CLAIMS_DB", str(CLAIMS_DB))  # the agent reads the served copy too: the pipeline deletes claims.sqlite on each rebuild
 CASE_DB = data_path("CASE_DB", "data/cases.sqlite")
@@ -109,6 +107,15 @@ def read_inbox_every(seconds: float) -> None:
 
 
 app = FastAPI(title="SuperPower", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def revalidate_ui_files(request: Request, call_next):
+    """The UI is plain files that change under the browser; make it recheck them (ETag) instead of keeping a stale copy."""
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 # Data pipeline (pipeline.py, radar.py via backend.py): read from data/served.sqlite.
 app.get("/api/radar")(backend.run_out_days)
@@ -560,6 +567,21 @@ def run_one(case_id: str):  # sync def: FastAPI runs it in its threadpool
     return run_case(case_id)
 
 
+@app.post("/api/sync")
+def sync_data():
+    """Sync: pull the portal, rebuild Claims and Run-out Days, publish, then open cases for what needs chasing.
+    Sends no mail; chasing stays with Run agent and auto-run."""
+    from agent_factory.detect import detect
+    from agent_factory.runner import make_manager
+    backend.refresh()
+    tm = make_manager()
+    try:
+        opened = detect(tm)
+    finally:
+        tm.claims_db.close()
+    return {"opened": len(opened), "cases": [c.get("case_id") for c in opened]}
+
+
 @app.post("/api/run")
 def run_all(limit: Optional[int] = None):
     from agent_factory.runner import run_cycle
@@ -922,7 +944,7 @@ def plant():
                                        [(o, x["part_id"]) for o, _ in pairs for x in open_cases if x["order_number"] == o])})
     return {
         "today": t,
-        "plant": {"name": site.get("name"), "city": site.get("city"), "lat": _float(site["lat"]), "lon": _float(site["lon"]),
+        "plant": {"name": site.get("name"), "city": site.get("city"), "country": site.get("country"), "lat": _float(site["lat"]), "lon": _float(site["lon"]),
                   "src": {"file": site["_file"], "row": site["_row"]}} if site else None,
         "suppliers": out_sup,
         "shipments": out_ship,

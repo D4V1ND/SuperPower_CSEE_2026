@@ -180,6 +180,12 @@ def test_app_loads_dotenv_from_the_repo(monkeypatch, tmp_path):
     assert calls and calls[0] == m.ROOT / ".env"
 
 
+def test_ui_files_are_revalidated(env):
+    client, _, _ = env
+    r = client.get("/")
+    assert r.headers.get("cache-control") == "no-cache"
+
+
 def test_money_costs_a_stopped_line_rates_suppliers_and_tracks_prices(env):
     c, b, m = env
     (b["root"] / "products.csv").write_text("product_id,name,assembly_line,std_cost_eur\nPR-1,Pump One,L1,12.5\n")
@@ -349,3 +355,13 @@ def test_settings_save_sign_off_and_keep_the_token_secret(env, tmp_path, monkeyp
     ctx = ToolContext("c1", config={"mail": {"sender": "a@x.test", "signature": "Ava\nProcurement"}})
     assert actions._signoff(ctx) == "Ava\nProcurement"
     assert actions._signoff(ToolContext("c1", config={"mail": {"sender": "a@x.test"}})) == "a@x.test"
+
+
+def test_sync_rebuilds_data_and_opens_cases_without_mail(env, monkeypatch):
+    c, _, m = env
+    from agent_factory import detect as d
+    calls = []
+    monkeypatch.setattr(m.backend, "refresh", lambda: calls.append("refresh"))
+    monkeypatch.setattr(d, "detect", lambda tm: calls.append("detect") or [{"case_id": "C-1"}])
+    assert c.post("/api/sync").json() == {"opened": 1, "cases": ["C-1"]}
+    assert calls == ["refresh", "detect"]

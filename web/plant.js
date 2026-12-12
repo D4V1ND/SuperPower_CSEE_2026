@@ -26,7 +26,7 @@ const chipLevel = (d) => d.open_cases ? (d.risk === "none" ? "low" : d.risk) : "
 const el = document.getElementById("globe");
 const dossier = document.getElementById("dossier");
 let g, layer, ring, hoverRing, tip;
-let shipSprites = [];   // [material, base size] for the Shipment badges and glyphs, scaled with the zoom
+let shipSprites = [], geoLabels = [];   // country and continent names on the globe   // [material, base size] for the Shipment badges and glyphs, scaled with the zoom
 let data = null, parts = [], places = [], byKey = new Map(), legs = [], labels = [], related = new Map();
 let hover = null, focusKey = null;
 
@@ -70,6 +70,27 @@ function points(list, size, map = disc, extra = {}) {
 }
 const marker = (color) => new THREE.Sprite(new THREE.SpriteMaterial({ map: ringTex, color, transparent: true, depthTest: false, depthWrite: false }));
 
+// Where to write a country or continent name on the globe: geography, not Customer data. A label sits on the
+// country's middle, nudged off where a supplier label would usually sit. ISO 3166 alpha-2 -> [name, lat, lon, continent]
+const COUNTRY = {
+  DE: ["Germany", 51.0, 10.4, "EU"], PL: ["Poland", 52.2, 19.4, "EU"], CZ: ["Czechia", 49.8, 15.5, "EU"], FR: ["France", 46.6, 2.4, "EU"],
+  IT: ["Italy", 42.8, 12.6, "EU"], ES: ["Spain", 40.2, -3.6, "EU"], PT: ["Portugal", 39.6, -8.0, "EU"], NL: ["Netherlands", 52.2, 5.5, "EU"],
+  BE: ["Belgium", 50.6, 4.6, "EU"], AT: ["Austria", 47.6, 14.1, "EU"], CH: ["Switzerland", 46.8, 8.2, "EU"], HU: ["Hungary", 47.2, 19.4, "EU"],
+  RO: ["Romania", 45.9, 24.9, "EU"], SK: ["Slovakia", 48.7, 19.7, "EU"], SE: ["Sweden", 62.5, 16.5, "EU"], FI: ["Finland", 63.5, 26.0, "EU"],
+  DK: ["Denmark", 56.0, 9.5, "EU"], NO: ["Norway", 61.5, 9.0, "EU"], GB: ["United Kingdom", 53.5, -2.0, "EU"], IE: ["Ireland", 53.2, -8.0, "EU"],
+  TR: ["Türkiye", 39.0, 35.2, "AS"], UA: ["Ukraine", 49.0, 31.4, "EU"], RS: ["Serbia", 44.0, 20.8, "EU"], SI: ["Slovenia", 46.1, 14.8, "EU"],
+  CN: ["China", 33.5, 104.0, "AS"], KR: ["South Korea", 35.6, 128.6, "AS"], JP: ["Japan", 36.5, 138.5, "AS"], TW: ["Taiwan", 23.7, 121.0, "AS"],
+  IN: ["India", 22.5, 79.0, "AS"], VN: ["Vietnam", 15.5, 106.5, "AS"], TH: ["Thailand", 15.2, 101.0, "AS"], MY: ["Malaysia", 4.0, 102.0, "AS"],
+  ID: ["Indonesia", -2.5, 117.0, "AS"], PH: ["Philippines", 12.5, 122.5, "AS"], SG: ["Singapore", 1.35, 103.8, "AS"], IL: ["Israel", 31.0, 34.9, "AS"],
+  AE: ["UAE", 24.0, 54.0, "AS"], SA: ["Saudi Arabia", 24.0, 45.0, "AS"], PK: ["Pakistan", 30.0, 69.5, "AS"], BD: ["Bangladesh", 23.8, 90.3, "AS"],
+  US: ["United States", 39.5, -98.5, "NA"], CA: ["Canada", 57.0, -102.0, "NA"], MX: ["Mexico", 23.6, -102.5, "NA"],
+  BR: ["Brazil", -10.5, -53.0, "SA"], AR: ["Argentina", -35.0, -65.0, "SA"], CL: ["Chile", -32.0, -71.0, "SA"],
+  ZA: ["South Africa", -29.0, 24.5, "AF"], MA: ["Morocco", 31.8, -6.8, "AF"], EG: ["Egypt", 26.5, 30.0, "AF"], TN: ["Tunisia", 34.0, 9.5, "AF"],
+  AU: ["Australia", -25.5, 134.0, "OC"], NZ: ["New Zealand", -41.5, 172.5, "OC"],
+};
+const CONTINENT = { EU: ["Europe", 57.5, 24.0], AS: ["Asia", 47.0, 92.0], NA: ["North America", 48.0, -102.0],
+  SA: ["South America", -18.0, -58.0], AF: ["Africa", 6.0, 20.0], OC: ["Oceania", -24.0, 140.0] };
+
 // where a Shipment is now: on its own lane, as far along as today sits between departure and arrival
 function onLane(chain, etd, eta, today) {
   const t0 = Date.parse(etd), t1 = Date.parse(eta), now = Date.parse(today);
@@ -101,8 +122,19 @@ const line = (pts, color, opacity, radius = 0.0024) => new THREE.Mesh(
 
 // ---- globe ----------------------------------------------------------------------------------
 function init() {
-  g = routeGlobe(el, { spin: 0.012, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [], palette: PALETTE }); // our own markers and lanes, not the demo ones
+  g = routeGlobe(el, { spin: 0.05, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [], palette: PALETTE }); // our own markers and lanes, not the demo ones
   g.zoomOnWheel = true;
+  g.keepSpinWhenZoomed = true;   // the globe keeps turning; only a focused location holds it still
+  // first open: one full turn, fast at first, that settles into the idle spin
+  let intro = matchMedia("(prefers-reduced-motion: reduce)").matches ? null : { t: 0, turned: 0 };
+  g.canvas.addEventListener("pointerdown", () => (intro = null), { once: true });
+  g.onFrame((dt) => {
+    if (!intro) return;
+    intro.t = Math.min(1, intro.t + dt / 2.6);
+    const a = Math.PI * 2 * (1 - (1 - intro.t) ** 3);
+    g.globe.rotation.y += a - intro.turned; intro.turned = a;
+    if (intro.t >= 1) intro = null;
+  });
   el.prepend(g.canvas);
   tip = document.createElement("div");
   tip.className = "tip"; tip.hidden = true; el.appendChild(tip);
@@ -155,6 +187,11 @@ function placeLabels() {
     placed.push({ x, y, w, h });
     l.el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
   }
+  for (const l of geoLabels) {
+    const p = screen(l.pos);
+    l.el.style.visibility = p ? "visible" : "hidden";
+    if (p) l.el.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) translate(-50%, -50%)`;
+  }
 }
 
 const PRIORITY = { plant: 4, supplier: 3, ship: 1.5, port: 0 };
@@ -172,7 +209,8 @@ function pick(e) {
 
 function setHover(p, mx = 0, my = 0) {
   hover = p;
-  g.hold = !!p || !!focusKey;
+  g.hold = !!focusKey;
+  g.pace = p ? 0.25 : 1;   // over a marker the globe slows down so its tooltip stays readable
   g.canvas.style.cursor = p ? "pointer" : "grab";
   tip.hidden = !p;
   if (hoverRing) hoverRing.visible = !!p && p.key !== focusKey;
@@ -366,8 +404,7 @@ document.getElementById("places-list").addEventListener("click", (e) => {
 export function enterDash() {
   if (!g) return;
   if (focusKey) unfocus();
-  setHover(null);
-  g.kick?.(5);
+  setHover(null);   // no spin impulse here: a whip spin on top of the fade read as the globe shaking
   setTimeout(() => { if (document.body.classList.contains("dashing")) g.resetView?.(); }, 900);   // out of sight by then: back to the default view
 }
 export function leaveDash() { g?.resetView?.(); }
@@ -382,6 +419,7 @@ function draw() {
     layer.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); });
   }
   labels.forEach((l) => l.el.remove());
+  geoLabels.forEach((l) => l.el.remove()); geoLabels = [];
   layer = new THREE.Group(); places = []; byKey = new Map(); legs = []; labels = []; related = new Map(); shipSprites = [];
   g.globe.add(layer);
   ring = marker(ACCENT); ring.visible = false; ring.scale.setScalar(0.06); ring.renderOrder = 5;
@@ -399,6 +437,14 @@ function draw() {
     : `<b>No coordinates found</b><span>No CSV under the data root has lat and lon for the plant or a Supplier.</span>`;
 
   const pp = plant && add("plant", "plant", plant.lat, plant.lon, ACCENT, plant, 1.007);
+  // the countries we buy from (and the plant's), and the continents they sit on
+  const codes = new Set([...sups.map((x) => x.country), plant?.country].filter((c) => c && COUNTRY[c]));
+  const geo = (text, lat, lon, kind) => {
+    const e = document.createElement("div"); e.className = `geo ${kind}`; e.textContent = text; e.setAttribute("aria-hidden", "true");
+    el.appendChild(e); geoLabels.push({ el: e, pos: latLon(lat, lon, 1.004) });
+  };
+  for (const c of new Set([...codes].map((c) => COUNTRY[c][3]))) geo(...CONTINENT[c], "continent");
+  for (const c of codes) geo(COUNTRY[c][0], COUNTRY[c][1], COUNTRY[c][2], "country");
   const sp = Object.fromEntries(sups.map((s) => [s.supplier_id, add("supplier", s.supplier_id, s.lat, s.lon, RISK[s.open_cases ? s.risk : "none"], s)]));
   const ports = Object.fromEntries((data.ports || []).map((x) => [x.code, add("port", x.code, x.lat, x.lon, PORT, x, 1.004)]));
   const chainOf = (s) => {
