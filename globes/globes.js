@@ -86,6 +86,8 @@ function stage(el, { spin, tilt = 0.3, lon = 0, frame: fitTo = 1.28 }, build) { 
     zoomTo = THREE.MathUtils.clamp(z, 1, 4);
   };
   handle.flyHome = () => { focus = null; zoomTo = 1; };
+  // resetView eases back to the framing the globe started with, then lets the idle spin carry on
+  handle.resetView = () => { focus = { yaw: faceLon(lon), pitch: tilt, release: true }; zoomTo = 1; vel = 0; };
   handle.isZoomed = () => zoomTo > 1.001;
   handle.zoomLevel = () => zoom;   // 1 = default framing, up to 4
   handle.kick = v => { vel += v; };   // a spin impulse in rad/s that decays on its own (about 0.65 s time-constant)
@@ -152,6 +154,7 @@ function stage(el, { spin, tilt = 0.3, lon = 0, frame: fitTo = 1.28 }, build) { 
         const k = still ? 1 : 1 - Math.exp(-dt / 0.3);
         globe.rotation.y += wrap(focus.yaw - globe.rotation.y) * k;
         globe.rotation.x += (focus.pitch - globe.rotation.x) * k;
+        if (focus.release && Math.abs(wrap(focus.yaw - globe.rotation.y)) < 0.004 && Math.abs(focus.pitch - globe.rotation.x) < 0.004) focus = null;
       } else {
         const zoomed = zoomTo > 1.001;
         const idle = still || handle.hold || zoomed ? 0 : spin * ease((sinceRelease - 0.4) / 1.8);
