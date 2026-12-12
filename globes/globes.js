@@ -87,6 +87,7 @@ function stage(el, { spin, tilt = 0.3, lon = 0, frame: fitTo = 1.28 }, build) { 
   };
   handle.flyHome = () => { focus = null; zoomTo = 1; };
   handle.isZoomed = () => zoomTo > 1.001;
+  handle.zoomLevel = () => zoom;   // 1 = default framing, up to 4
   handle.kick = v => { vel += v; };   // a spin impulse in rad/s that decays on its own (about 0.65 s time-constant)
 
   const fit = () => {

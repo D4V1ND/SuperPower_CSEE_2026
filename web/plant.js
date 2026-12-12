@@ -26,6 +26,7 @@ const chipLevel = (d) => d.open_cases ? (d.risk === "none" ? "low" : d.risk) : "
 const el = document.getElementById("globe");
 const dossier = document.getElementById("dossier");
 let g, layer, ring, hoverRing, tip;
+let shipSprites = [];   // [material, base size] for the Shipment badges and glyphs, scaled with the zoom
 let data = null, parts = [], places = [], byKey = new Map(), legs = [], labels = [], related = new Map();
 let hover = null, focusKey = null;
 
@@ -119,6 +120,8 @@ function init() {
   g.onFrame((dt, time) => {
     const pulse = 1 + 0.12 * Math.sin(time * 3.2);
     if (ring?.visible) ring.scale.setScalar(ring.userData.size * pulse);
+    const grow = Math.min(2.4, (g.zoomLevel?.() ?? 1) ** 0.75);   // zoomed in, Shipments grow with the map, a bit slower
+    for (const [m, base] of shipSprites) m.size = base * grow;
     placeLabels();
   });
 }
@@ -366,7 +369,7 @@ function draw() {
     layer.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); });
   }
   labels.forEach((l) => l.el.remove());
-  layer = new THREE.Group(); places = []; byKey = new Map(); legs = []; labels = []; related = new Map();
+  layer = new THREE.Group(); places = []; byKey = new Map(); legs = []; labels = []; related = new Map(); shipSprites = [];
   g.globe.add(layer);
   ring = marker(ACCENT); ring.visible = false; ring.scale.setScalar(0.06); ring.renderOrder = 5;
   hoverRing = marker(INK); hoverRing.visible = false; hoverRing.scale.setScalar(0.045); hoverRing.material.opacity = 0.7; hoverRing.renderOrder = 5;
@@ -424,11 +427,11 @@ function draw() {
 
   layer.add(points(Object.values(ports).map((p) => ({ pos: p.pos, color: p.color })), 6));
   const badges = points(ships.map((p) => ({ pos: p.pos, color: "#ffffff" })), 32, badgeTex);
-  badges.renderOrder = 2; layer.add(badges);
+  badges.renderOrder = 2; layer.add(badges); shipSprites.push([badges.material, 32]);
   for (const mode of new Set(ships.map((p) => p.data.mode))) {  // plane, ship or truck per Shipment
     const glyphs = points(ships.filter((p) => p.data.mode === mode).map((p) => ({ pos: p.pos, color: p.color })),
       MODE_ICON[mode] ? 17 : 8, MODE_ICON[mode] ?? disc);
-    glyphs.renderOrder = 3; layer.add(glyphs);
+    glyphs.renderOrder = 3; layer.add(glyphs); shipSprites.push([glyphs.material, MODE_ICON[mode] ? 17 : 8]);
   }
   layer.add(points(Object.values(sp).map((p) => ({ pos: p.pos, color: p.color })), 11));
   if (pp) {
