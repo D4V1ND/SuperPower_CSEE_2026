@@ -85,7 +85,7 @@ One implementation per layer. Each layer reads the one below it and nothing else
 
 ### 2. Tools. **Owner: Chia**
 
-`toolkit/`. See [TOOLKIT.md](TOOLKIT.md) and [docs/toolkit/](docs/toolkit/).
+`toolkit/`. See [docs/toolkit/README.md](docs/toolkit/README.md) and [docs/toolkit/](docs/toolkit/).
 
 - Tools in four layers: state (reads), judgment (checks), action (email, RFQ, escalate), cases (memory).
 - The ToolManager gives each agent one bundle per trigger (`toolkit/bundles.yaml`) and gates every call. Anything financial needs a human.
@@ -112,12 +112,13 @@ One implementation per layer. Each layer reads the one below it and nothing else
 ## Repository layout
 
 ```
-sync.py, pipeline.py, documents.py, radar.py   data                 (Davin)
-toolkit/                                       tools, bundles, case store, MCP   (Chia)
-agent_factory/                                 agent specs, detect, review, runner (Jackson)
-app/, web/, globes/                            API, UI, 3D           (Wen)
-tests/, test_*.py                              made-up Customers only
-data/                                          Customer data, git-ignored
+data_factory/    sync, pipeline, documents, radar, backend: portal -> Claims -> resolved tables   (Davin)
+toolkit/         tools, bundles, case store, MCP   (Chia)
+agent_factory/   agent specs, detect, review, runner (Jackson)
+app/, web/, globes/   API, UI, 3D           (Wen)
+tests/           one folder per package (data_factory, toolkit, agent_factory, app); made-up Customers only
+docs/            architecture, ADRs, toolkit design docs
+data/            Customer data, git-ignored
 ```
 
 The agent package is `agent_factory/`, not `agents/`, because `agents` is the import name of the OpenAI Agents SDK.
@@ -127,7 +128,7 @@ The agent package is `agent_factory/`, not `agents/`, because `agents` is the im
 ```bash
 cp .env.example .env    # fill in LIO_TOKEN and OPENAI_API_KEY
 uv venv && uv pip install -r requirements.txt
-python sync.py && python pipeline.py && python radar.py   # build data/claims.sqlite
+python -m data_factory.sync && python -m data_factory.pipeline && python -m data_factory.radar   # build data/claims.sqlite
 python -m agent_factory.runner --limit 5                  # one chase cycle
 uvicorn app.main:app                                      # UI on http://localhost:8000
 ```

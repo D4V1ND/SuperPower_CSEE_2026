@@ -1,4 +1,4 @@
-"""python test_pipeline.py: a made-up second Customer (German Layouts) through pipeline.build and radar.radar, no AI."""
+"""pytest tests/data_factory/test_pipeline.py: a made-up second Customer (German Layouts) through pipeline.build and radar.radar, no AI."""
 import json
 import sqlite3
 import tempfile
@@ -7,8 +7,7 @@ from pathlib import Path
 
 import openpyxl
 
-import pipeline
-import radar
+from data_factory import pipeline, radar
 
 
 def no_ai(*a):

@@ -1,6 +1,6 @@
 # Build plan: toolkit implementation (5 agents)
 
-Source of truth for behaviour: `docs/toolkit/01-07` (and `TOOLKIT.md`, `CONTEXT.md`). Doc 05 is the interface contract for core types, doc 06 for the ToolManager.
+Source of truth for behaviour: `docs/toolkit/01-07` (and `docs/toolkit/README.md`, `CONTEXT.md`). Doc 05 is the interface contract for core types, doc 06 for the ToolManager.
 Branch: `toolkit-implementation`. Python 3.11, venv at `.venv` (git-ignored; Windows: `.venv\Scripts\python`).
 
 ## Ownership (each agent writes ONLY its own files)

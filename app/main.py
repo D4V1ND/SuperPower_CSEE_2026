@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-import backend
+from data_factory import backend
 
 from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
@@ -73,9 +73,9 @@ def answer(a: Answer):
         raise HTTPException(400, str(e)) from None
     return {"saved": True}
 
-HINT_CLAIMS = "No Claims yet. Run `python sync.py`, then `python pipeline.py`, then `python radar.py`."
-HINT_RADAR = "No Run-out Days yet. Run `python radar.py`."
-HINT_STATE = "No resolved order or shipment state yet. Run `python radar.py`."
+HINT_CLAIMS = "No Claims yet. Run `python -m data_factory.sync`, then `python -m data_factory.pipeline`, then `python -m data_factory.radar`."
+HINT_RADAR = "No Run-out Days yet. Run `python -m data_factory.radar`."
+HINT_STATE = "No resolved order or shipment state yet. Run `python -m data_factory.radar`."
 
 
 

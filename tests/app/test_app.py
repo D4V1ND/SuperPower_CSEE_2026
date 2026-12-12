@@ -104,8 +104,8 @@ def test_parts_data_plant_doc(env):
 def test_missing_claims_says_what_to_run(env, tmp_path, monkeypatch):
     c, b, m = env
     monkeypatch.setattr(m, "CLAIMS_DB", tmp_path / "nope.sqlite")
-    assert "pipeline.py" in c.get("/api/parts").json()["hint"]
-    assert "sync.py" in c.get("/api/meta").json()["hints"][0]
+    assert "data_factory.pipeline" in c.get("/api/parts").json()["hint"]
+    assert "data_factory.sync" in c.get("/api/meta").json()["hints"][0]
     assert c.get("/api/cases").json()[0]["run_out_day"] is None
 
 
