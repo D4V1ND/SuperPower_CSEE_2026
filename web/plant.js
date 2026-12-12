@@ -6,8 +6,10 @@ import * as THREE from "three";
 import { routeGlobe, latLon } from "../globes/globes.js";
 import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink, setDash, showTab } from "./app.js";
 
-const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e6dcee", none: "#6f6779" }; // same values as style.css
-const ACCENT = "#ffcda7", SHIP = "#c9b3ff", PORT = "#aaa2b3";
+const RISK = { high: "#c0503f", medium: "#b7791f", low: "#8a948f", none: "#bdb6a8" }; // same values as style.css
+const ACCENT = "#5e9a82", SHIP = "#2f4a3e", PORT = "#6b7176", INK = "#1f2a24";
+// light globe for the cream page: warm paper ocean, deep-green land dots, soft sage rim and halo
+const PALETTE = { ocean: "#f3efe5", rim: "#cfe0d6", halo: "#a9cbbd", land: ["#2d3436", "#1f2a24"], landAlpha: 0.5 };
 const ZOOM = { plant: 2.1, supplier: 2.3, port: 2.7, ship: 2.7 };
 const RISK_TEXT = { high: "Line Stopper", medium: "Runs out within 14 days", low: "Run-out later" };
 const TRIGGER = { line_stopper: "Line Stopper", late_confirmation: "No confirmation", shipment_delay: "Shipment late",
@@ -74,7 +76,7 @@ const line = (pts, color, opacity) => new THREE.Line(new THREE.BufferGeometry().
 
 // ---- globe ----------------------------------------------------------------------------------
 function init() {
-  g = routeGlobe(el, { spin: 0.012, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [] }); // our own markers and lanes, not the demo ones
+  g = routeGlobe(el, { spin: 0.012, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [], palette: PALETTE }); // our own markers and lanes, not the demo ones
   g.zoomOnWheel = true;
   el.prepend(g.canvas);
   tip = document.createElement("div");
@@ -344,7 +346,7 @@ function draw() {
   layer = new THREE.Group(); places = []; byKey = new Map(); legs = []; labels = []; related = new Map();
   g.globe.add(layer);
   ring = marker(ACCENT); ring.visible = false; ring.scale.setScalar(0.06); ring.renderOrder = 5;
-  hoverRing = marker("#ffffff"); hoverRing.visible = false; hoverRing.scale.setScalar(0.045); hoverRing.material.opacity = 0.7; hoverRing.renderOrder = 5;
+  hoverRing = marker(INK); hoverRing.visible = false; hoverRing.scale.setScalar(0.045); hoverRing.material.opacity = 0.7; hoverRing.renderOrder = 5;
   layer.add(ring, hoverRing);
 
   const add = (kind, id, lat, lon, color, d, alt = 1.006) => {
@@ -392,8 +394,8 @@ function draw() {
       MODE_ICON[mode] ? 22 : 8, MODE_ICON[mode] ?? disc));
   layer.add(points(Object.values(sp).map((p) => ({ pos: p.pos, color: p.color })), 11));
   if (pp) {
-    layer.add(points([{ pos: pp.pos, color: ACCENT }], 26, glow, { blending: THREE.AdditiveBlending }));
-    layer.add(points([{ pos: pp.pos, color: "#ffffff" }], 7));
+    layer.add(points([{ pos: pp.pos, color: ACCENT }], 26, glow));   // normal blend: added light would vanish on cream
+    layer.add(points([{ pos: pp.pos, color: INK }], 7));
   }
 
   const addLabel = (p, html, cls) => {
