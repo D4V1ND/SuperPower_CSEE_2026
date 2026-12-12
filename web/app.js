@@ -19,7 +19,7 @@ const VIEWS = {
 };
 
 const ui = { cases: null, error: null, view: "active", selected: null, cursor: null, supplier: null,
-  meta: { today: null, hints: [], max_attempts: null }, justSent: false, fresh: false, tab: "overview" };
+  meta: { today: null, hints: [], max_attempts: null }, justSent: false, fresh: false, tab: "cases", backTo: "cases" };
 
 export async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
@@ -28,11 +28,55 @@ export async function api(path, opts = {}) {
   return body;
 }
 
-function toast(text, err = false) {
-  const t = $("#toast");
-  t.textContent = text; t.className = "toast" + (err ? " err" : ""); t.hidden = false;
-  clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), err ? 6000 : 3200);
+// A notification, like macOS: top right, slides in, waits while the pointer is on it, click opens the case.
+export function notify({ title, body = "", tone = "ok", caseId = null, ms = 7000 }) {
+  const box = $("#notes");
+  const n = document.createElement("div");
+  n.className = `note ${tone}`; n.setAttribute("role", "status");
+  n.innerHTML = `<span class="n-ic" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 9h13M9 2.5c-2.2 2-3.2 4.2-3.2 6.5s1 4.5 3.2 6.5M9 2.5c2.2 2 3.2 4.2 3.2 6.5s-1 4.5-3.2 6.5" stroke="currentColor" stroke-width="1.5"/></svg></span>
+    <div class="n-body"><div class="n-top"><b>${esc(title)}</b><time>now</time></div>${body ? `<div class="n-sub">${esc(body)}</div>` : ""}</div>
+    <button class="n-x" aria-label="Dismiss"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>`;
+  let timer;
+  const close = () => { clearTimeout(timer); n.classList.add("out"); setTimeout(() => n.remove(), 240); };
+  const arm = () => { clearTimeout(timer); timer = setTimeout(close, ms); };
+  n.addEventListener("pointerenter", () => clearTimeout(timer));
+  n.addEventListener("pointerleave", arm);
+  n.addEventListener("click", (e) => { if (e.target.closest(".n-x")) return close(); close(); if (caseId) openCase(caseId); });
+  box.prepend(n);
+  while (box.children.length > 3) { const old = [...box.children].reverse().find((x) => !x.classList.contains("ask")); if (!old) break; old.remove(); }   // never drop an open question
+  arm();
 }
+// A question the person must answer, shown as a notification with buttons instead of a browser dialog. Resolves true or false.
+function confirmNote({ title, body = "", yes = "Confirm", no = "Cancel" }) {
+  return new Promise((resolve) => {
+    const n = document.createElement("div");
+    n.className = "note ask accent"; n.setAttribute("role", "alertdialog"); n.setAttribute("aria-label", title);
+    n.innerHTML = `<span class="n-ic" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M9 5.5v4.2M9 12.2v.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
+      <div class="n-body"><div class="n-top"><b>${esc(title)}</b></div>${body ? `<div class="n-sub">${esc(body)}</div>` : ""}
+        <div class="n-btns"><button class="btn" data-no>${esc(no)}</button><button class="btn primary" data-yes>${esc(yes)}</button></div></div>`;
+    const done = (v) => { document.removeEventListener("keydown", key, true); n.classList.add("out"); setTimeout(() => n.remove(), 240); resolve(v); };
+    const key = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); } };
+    n.querySelector("[data-yes]").addEventListener("click", () => done(true));
+    n.querySelector("[data-no]").addEventListener("click", () => done(false));
+    document.addEventListener("keydown", key, true);
+    $("#notes").prepend(n);
+    n.querySelector("[data-yes]").focus({ preventScroll: true });
+  });
+}
+const caseName = (id) => { const c = (ui.cases || []).find((x) => x.case_id === id); return c ? [c.supplier_name, c.part_name].filter(Boolean).join(" / ") : id; };
+const afterRun = (r) => {   // what a finished agent run means for the person
+  if (r.error) return { title: "Agent stopped", body: r.error, tone: "err" };
+  if (r.skipped) return { title: "Nothing to run", body: r.state === "awaiting_human" ? "This case is waiting for a person." : "This case is closed.", tone: "ok" };
+  const w = { approval: "A draft is ready for your approval.", question: "The agent has a question for you.", escalation: "The agent needs your decision." };
+  const text = r.state === "awaiting_human" ? w[r.human_reason] || "The agent needs you."
+    : r.state === "awaiting_reply" ? "Waiting for the supplier's reply."
+    : r.state === "closed" ? `Closed: ${label(r.outcome || "done")}.` : `State: ${label(r.state)}.`;
+  return { title: "Agent finished", body: text, tone: r.state === "awaiting_human" ? "accent" : "ok" };
+};
+
+// every message to the person is a notification at the top right: results, confirmations and errors alike
+const toast = (text, err = false) => notify({ title: text, tone: err ? "err" : "ok", ms: err ? 9000 : 5000 });
+const DONE = { takeover: "Case taken over", close: "Case closed", approve: "Sent to the supplier" };
 
 export const fmtDate = (iso) => iso ? new Date(String(iso).length === 10 ? iso + "T12:00:00" : iso)
   .toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "–";
@@ -74,8 +118,17 @@ function nextAction(c) {
 }
 
 // ---- board ---------------------------------------------------------------
+let seenCases = null;
+function announceNewCases(list) {   // a case that was not there on the last look: detection or the agent opened it
+  if (seenCases) {
+    const fresh = list.filter((c) => !seenCases.has(c.case_id));
+    for (const c of fresh.slice(0, 2)) notify({ title: "New case opened", body: [c.supplier_name, c.part_name].filter(Boolean).join(" / "), caseId: c.case_id });
+    if (fresh.length > 2) notify({ title: `${fresh.length - 2} more cases opened` });
+  }
+  seenCases = new Set(list.map((c) => c.case_id));
+}
 async function loadCases() {
-  try { ui.cases = await api("/api/cases"); ui.error = null; } catch (e) { ui.error = e.message; }
+  try { ui.cases = await api("/api/cases"); ui.error = null; announceNewCases(ui.cases); } catch (e) { ui.error = e.message; }
   renderAttention();
   renderBoard();
 }
@@ -173,6 +226,7 @@ document.addEventListener("keydown", (e) => {
   else if (listing && e.key === "Enter" && ui.cursor && !e.target.closest("button, a")) { e.preventDefault(); openCase(ui.cursor); }
   else if (e.key === "Escape" && !e.defaultPrevented) {   // plant.js takes Esc first when a location is zoomed in
     if (ui.supplier && listing) { ui.supplier = null; renderBoard(); }
+    else if (dashOpen() && ui.tab === "detail") showTab(ui.backTo || "cases");
     else if (dashOpen()) setDash(false);
   }
 });
@@ -224,6 +278,7 @@ function detailSkeleton() {
 export async function openCase(id) {
   const first = ui.selected !== id;
   ui.selected = id; ui.cursor = id;
+  if (ui.tab !== "detail") ui.backTo = dashOpen() ? ui.tab : "cases";   // the back arrow returns to where the case was opened from
   if (first) ui.fresh = true; // the detail card animates in only when a different case opens
   showTab("detail");
   renderBoard();
@@ -248,6 +303,7 @@ function renderDetail(d) {
 
   $("#detail").innerHTML = `<div class="detail ${ui.fresh ? "enter" : ""}">
     <header class="d-head">
+      <button class="icon-btn small back-btn" data-back aria-label="Back" title="Back"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13 8H3M7.5 3.5L3 8l4.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <div class="crumbs">${c.order_number ? `Order ${esc(c.order_number)}${c.line_number ? `/${esc(c.line_number)}` : ""} · ` : ""}${rank ? `Chase Priority #${rank} · ` : ""}${esc(c.case_id)} · ${esc(label(c.bundle))}</div>
       <h2>${esc(s?.name || c.supplier_id)}<span class="sep">/</span><span class="part">${esc(c.part_name || c.part_id || "")}</span></h2>
       <div class="meta">${triggerChip(c)}${stateTag(c)}${tries(c.followup_attempts)}
@@ -339,7 +395,7 @@ $("#detail").addEventListener("submit", async (e) => {
   if (!answer) return f.answer.focus();
   const ok = await busy(f.querySelector("button"), () => api(`/api/cases/${encodeURIComponent(ui.selected)}/questions/${encodeURIComponent(f.dataset.qid)}`,
     { method: "POST", body: JSON.stringify({ answer }) }));
-  if (ok) { toast("Answer saved. Run the agent to act on it."); await refresh(); openCase(ui.selected); }
+  if (ok) { notify({ title: "Answer saved", body: `${caseName(ui.selected)}: run the agent to act on it.`, caseId: ui.selected }); await refresh(); openCase(ui.selected); }
 });
 
 $("#detail").addEventListener("change", async (e) => {
@@ -352,16 +408,17 @@ $("#detail").addEventListener("change", async (e) => {
   } catch (err) { t.checked = !t.checked; toast(err.message, true); }
 });
 $("#detail").addEventListener("click", async (e) => {
+  if (e.target.closest("[data-back]")) return showTab(ui.backTo || "cases");
   if (e.target.closest("[data-reopen]")) return openCase(ui.selected);
   const b = e.target.closest("[data-act]");
   if (!b) return;
   const act = b.dataset.act;
-  if (act === "close" && !confirm("Close this case? The agent stops chasing it.")) return;
+  if (act === "close" && !(await confirmNote({ title: "Close this case?", body: `${caseName(ui.selected)}. The agent stops chasing it.`, yes: "Close case" }))) return;
   const id = encodeURIComponent(ui.selected);
   const ok = await busy(b, async () => {
     const r = await api(`/api/cases/${id}/${act}`, { method: "POST", body: "{}" });
-    if (act === "run") toast(r.error ? `Agent stopped: ${r.error}` : `Agent: ${label(r.state || r.action || "done")}`, !!r.error);
-    else toast({ takeover: "You own this case now", close: "Case closed", approve: "Sent to the Supplier" }[act]);
+    if (act === "run") notify({ ...afterRun(r), body: `${caseName(ui.selected)}: ${afterRun(r).body}`, caseId: ui.selected });
+    else notify({ title: DONE[act], body: caseName(ui.selected), caseId: ui.selected });
   });
   if (ok && act === "approve") ui.justSent = true;
   await refresh();
@@ -528,8 +585,9 @@ async function loadEvents() {
 
 $("#run").addEventListener("click", (e) => busy(e.target, async () => {
   const r = await api("/api/run", { method: "POST" });
-  const counts = Object.entries(r.counts || r).filter(([, v]) => typeof v === "number").map(([k, v]) => `${label(k)} ${v}`).join(" · ");
-  toast(`Cycle done${counts ? ` · ${counts}` : ""}`);
+  const runs = r.runs || [], held = runs.filter((x) => x.state === "awaiting_human").length;
+  notify({ title: "Cycle finished", tone: held ? "accent" : "ok",
+    body: `${runs.length} ${runs.length === 1 ? "case" : "cases"} run${r.opened?.length ? `, ${r.opened.length} new` : ""}${held ? `, ${held} waiting for you` : ""}.` });
   await refresh();
 }));
 
@@ -550,7 +608,7 @@ export function setDash(open) {
 }
 export function showTab(name) {
   ui.tab = name;
-  const section = name === "detail" ? "cases" : name;
+  const section = name === "detail" ? ui.backTo || "cases" : name;
   const tabs = [...document.querySelectorAll(".view")];
   tabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === section));
   for (const p of ["overview", "places", "cases-pane", "detail", "money", "data", "settings"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
@@ -559,7 +617,7 @@ export function showTab(name) {
   if (name === "settings") loadSettings();
   setDash(true);
 }
-$("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab === "detail" && !ui.selected ? "overview" : ui.tab)));
+$("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab)));
 $("#dash-close").addEventListener("click", () => setDash(false));
 $("#home").addEventListener("click", async () => {   // home: back to the globe; already there, a fresh page
   const zoomed = await plant().then((m) => m.isZoomed()).catch(() => false);
@@ -577,8 +635,17 @@ const KIND = {
   question: { title: "Your answer is needed", tone: "warn" },
   escalation: { title: "Your decision is needed", tone: "high" },
 };
+let seenNeeds = null;
 async function loadInbox() {
   try { inbox = await api("/api/inbox"); } catch { return; }
+  const ids = new Set(inbox.needs.map((n) => n.case_id));
+  if (seenNeeds) {   // the agent paused a case for the person since the last look
+    const fresh = inbox.needs.filter((n) => !seenNeeds.has(n.case_id));
+    for (const n of fresh.slice(0, 2)) notify({ title: (KIND[n.kind === "approval" && !n.draft ? "decision" : n.kind] || KIND.escalation).title,
+      body: [n.supplier_name, n.part_name].filter(Boolean).join(" / "), tone: "accent", caseId: n.case_id });
+    if (fresh.length > 2) notify({ title: `${fresh.length - 2} more need you`, tone: "accent" });
+  }
+  seenNeeds = ids;
   renderInbox();
 }
 const orderRef = (n) => n.order_number ? `Order ${esc(n.order_number)}${n.line_number ? `/${esc(n.line_number)}` : ""}` : "";
@@ -646,7 +713,9 @@ $("#needs").addEventListener("click", async (e) => {
   if (act === "open") return openCase(id);
   const ok = await busy(b, async () => {
     const r = await api(`/api/cases/${encodeURIComponent(id)}/${act}`, { method: "POST", body: JSON.stringify({ option: b.dataset.opt }) });
-    toast(act === "approve" ? "Sent to the Supplier" : r.state === "closed" ? "Decided: case closed" : "Decided: back to the agent. Run it to act on your choice.");
+    notify(act === "approve" ? { title: DONE.approve, body: caseName(id), caseId: id }
+      : r.state === "closed" ? { title: "Decided: case closed", body: caseName(id), caseId: id }
+      : { title: "Decision saved", body: `${caseName(id)}: back to the agent. Run it to act on your choice.`, caseId: id });
   });
   if (ok) await refresh();
 });
@@ -659,7 +728,7 @@ $("#needs").addEventListener("submit", async (e) => {
   const id = f.closest(".need").dataset.case;
   const ok = await busy(f.querySelector("button"), () => api(`/api/cases/${encodeURIComponent(id)}/questions/${encodeURIComponent(f.dataset.qid)}`,
     { method: "POST", body: JSON.stringify({ answer }) }));
-  if (ok) { toast("Answer saved. Run the agent to act on it."); await refresh(); }
+  if (ok) { notify({ title: "Answer saved", body: `${caseName(id)}: run the agent to act on it.`, caseId: id }); await refresh(); }
 });
 $("#feed").addEventListener("click", (e) => { const li = e.target.closest("[data-case]"); if (li) openCase(li.dataset.case); });
 
@@ -674,4 +743,4 @@ api("/api/meta").then((m) => {
   ui.meta = m;
   if (m.customer) { $("#customer").textContent = sentence(m.customer); $("#customer").hidden = false; }
 }).catch(() => {}).then(refresh);
-setInterval(() => { loadEvents().catch(() => {}); loadInbox(); }, 8000);
+setInterval(() => { loadEvents().catch(() => {}); loadInbox(); api("/api/cases").then(announceNewCases).catch(() => {}); }, 8000);

@@ -368,10 +368,10 @@ body.dashing .dash { visibility: visible; opacity: 1; pointer-events: auto; tran
 .view:hover { background: rgba(255,255,255,.5); color: var(--brand); }
 .view.active { background: #fff; color: var(--brand); font-weight: 700;
   box-shadow: inset 0 -1px 0 rgba(45,52,54,.06), 0 0 0 .5px rgba(45,52,54,.06), 0 3px 10px -3px rgba(45,52,54,.22); } .view:active { transform: scale(.98); }
-.back { display: flex; align-items: center; gap: 10px; height: 40px; margin-bottom: 14px; padding: 0 14px; border: 1px solid #000; border-radius: 999px; background: transparent;
-  color: #000; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; transition: background 160ms var(--ease-out), transform 160ms var(--ease-out); }
-.back:hover { background: rgba(0,0,0,.05); } .back:active { transform: scale(.97); }
-.back svg { color: var(--dim); }
+.back { display: grid; place-items: center; width: 40px; height: 40px; margin: 2px 0 8px 2px; padding: 0; border: 1px solid #000; border-radius: 50%; background: transparent;
+  color: #000; cursor: pointer; transition: background 160ms var(--ease-out), transform 160ms var(--ease-out); }
+.back:hover { background: rgba(0,0,0,.05); } .back:active { transform: scale(.94); }
+.back-btn { margin-bottom: 14px; }
 .badge { min-width: 20px; padding: 0 6px; border-radius: 999px; background: var(--sage); color: var(--accent-ink); font-size: 12.5px; font-weight: 700; line-height: 20px; text-align: center; }
 .dash-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; opacity: 0; transform: translateY(8px); transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out); }
 body.dashing .dash-main { opacity: 1; transform: none; transition: opacity 360ms var(--ease-out) 180ms, transform 460ms var(--ease-out) 180ms; }
@@ -489,6 +489,29 @@ body.zoomed .legend { pointer-events: none; }
   .dossier { left: 16px; width: auto; top: auto; bottom: 16px; max-height: 58vh; }
   .brand .customer { display: none; }
 }
+
+/* notifications: top right under the header, stacked, newest on top */
+.notes { position: fixed; z-index: 60; top: 80px; right: 16px; display: flex; flex-direction: column; gap: 10px; width: 360px; max-width: calc(100vw - 32px); pointer-events: none; }
+.note { position: relative; display: flex; align-items: flex-start; gap: 12px; padding: 12px 36px 12px 12px; border: 1px solid rgba(255,255,255,.75); border-radius: 22px; pointer-events: auto; cursor: pointer;
+  background: rgba(253,251,246,.8); backdrop-filter: blur(26px) saturate(1.8); -webkit-backdrop-filter: blur(26px) saturate(1.8);
+  box-shadow: 0 14px 44px -10px rgba(0,0,0,.28), 0 1px 0 rgba(255,255,255,.8) inset; transition: opacity 220ms var(--ease-out), transform 240ms var(--ease-out);
+  animation: note-in 440ms var(--ease-out) both; }
+.note.out { opacity: 0; transform: translateX(28px) scale(.97); pointer-events: none; }
+@keyframes note-in { from { opacity: 0; transform: translateX(32px) scale(.96); } }
+.n-ic { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 10px; background: var(--accent); color: #fff; }
+.note.err .n-ic { background: #c0503f; } .note.accent .n-ic { background: #3f7560; }
+.n-body { min-width: 0; flex: 1; }
+.n-top { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.n-top b { color: #111; font-size: 14px; font-weight: 700; letter-spacing: -.01em; } .n-top time { color: var(--faint); font-size: 12px; }
+.n-sub { margin-top: 1px; color: #3b4046; font-size: 13px; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.n-x { position: absolute; top: 8px; right: 8px; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%; background: rgba(0,0,0,.08); color: var(--dim);
+  opacity: 0; cursor: pointer; transition: opacity 140ms var(--ease-out); }
+.note:hover .n-x, .n-x:focus-visible { opacity: 1; }
+@media (max-width: 760px) { .notes { top: 72px; } }
+
+.note.ask { cursor: default; padding-right: 14px; }
+.n-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.n-btns .btn { height: 30px; padding: 0 14px; font-size: 13px; }
 
 /* money view */
 .mtiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
