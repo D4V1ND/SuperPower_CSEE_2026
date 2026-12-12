@@ -634,7 +634,12 @@ const KIND = {
   decision: { title: "Your decision is needed", tone: "high" },
   question: { title: "Your answer is needed", tone: "warn" },
   escalation: { title: "Your decision is needed", tone: "high" },
+  handover: { title: "Handed to you", tone: "high" },
 };
+// One question form; options come as native suggestions on the answer field.
+const qForm = (q) => `<form class="question" data-qid="${esc(q.qid)}"><label>${esc(q.text)}</label>
+      <div class="qrow"><input name="answer" placeholder="Your answer" autocomplete="off" ${(q.options || []).length ? `list="o-${esc(q.qid)}"` : ""}><button class="btn primary">Send answer</button></div>
+      ${(q.options || []).length ? `<datalist id="o-${esc(q.qid)}">${q.options.map((o) => `<option value="${esc(o)}">`).join("")}</datalist>` : ""}</form>`;
 let seenNeeds = null;
 async function loadInbox() {
   try { inbox = await api("/api/inbox"); } catch { return; }
@@ -653,7 +658,7 @@ const clamp = (t, n = 420) => { t = String(t ?? "").trim(); return t.length > n 
 
 function needCard(n) {
   const kind = n.kind === "approval" && !n.draft ? "decision" : n.kind;
-  const k = KIND[kind] || KIND.escalation, e = n.escalation;
+  const k = KIND[n.handover ? "handover" : kind] || KIND.escalation, e = n.escalation;
   const d = daysTo(n.run_out_day);
   const facts = [orderRef(n), n.line_stopper ? `<span class="risk-high">Line Stopper</span>` : "",
     n.run_out_day ? `Run-out ${fmtDate(n.run_out_day)}${d != null ? ` (${d} d)` : ""}` : ""].filter(Boolean).join(" · ");
@@ -662,16 +667,18 @@ function needCard(n) {
     body = `<div class="draft"><b>${esc(n.draft.subject || "(no subject)")}</b><p>${esc(clamp(splitBody(n.draft.body).english || splitBody(n.draft.body).native))}</p></div>`;
     foot = `<button class="btn primary" data-do="approve">Approve and send</button>`;
   } else if (kind === "question" && (n.questions || []).length) {
-    body = (n.questions || []).map((q) => `<form class="question" data-qid="${esc(q.qid)}"><label>${esc(q.text)}</label>
-      <div class="qrow"><input name="answer" placeholder="Your answer" autocomplete="off"><button class="btn primary">Send answer</button></div></form>`).join("")
-      || `<p class="dnote">The agent is waiting on you. Open the case to see why.</p>`;
+    body = (n.questions || []).map(qForm).join("");
   } else if (!e) {
-    body = `<p class="dnote">${esc(n.note || "The agent is waiting on you. Open the case to see why.")}</p>`;
+    body = `<p class="dnote">${esc(n.note || "The agent is waiting on you. Open the case to see why.")}</p>`
+      + (n.pause_key ? qForm({ qid: n.pause_key, text: "Tell the agent what to do next (or reply 2 to close)" }) : "");
   } else {
     body = `${e?.brief ? `<p class="brief">${esc(clamp(e.brief, 520))}</p>` : ""}
       ${(e?.options || []).map((o) => `<button class="opt ${o.key === e.recommended ? "rec" : ""}" data-do="decide" data-opt="${esc(o.key)}"><b>${esc(o.label)}</b>${o.key === e.recommended ? `<span class="tagr">Agent recommends</span>` : ""}<span>${esc(o.consequence)}</span></button>`).join("")}
       ${!n.asked && e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
   }
+  if (kind !== "question" && (n.questions || []).length) body += n.questions.map(qForm).join("");   // everything open, on one card
+  if (n.handover) body = `<p class="dnote" style="white-space:pre-line">${esc(n.handover)}</p>` + body;
+  else if (n.round && n.round <= n.cap) body += `<div class="muted owner">Question ${n.round} of ${n.cap} to people${n.default ? ` · with no reply by ${esc(n.default.due)}: ${esc(n.default.label)}` : ""}</div>`;
   if (n.asked) body += `<div class="muted owner">Emailed to ${esc(n.asked)}: their reply acts on it, or act here</div>`;
   return `<article class="need ${k.tone}" data-case="${esc(n.case_id)}">
     <header><span class="kind">${k.title}</span><span class="when">${n.since ? ago(n.since) : ""}</span></header>

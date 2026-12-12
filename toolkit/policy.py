@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 SIDE_EFFECT_ORDER = {"read": 0, "write": 1, "external_send": 2, "commit": 3}
@@ -75,6 +76,7 @@ class GateCtx:
     key: str | None = None
     round: int = 1
     sender: str | None = None         # set by gate_registered_sender
+    approval: int | None = None       # set by gate_financial when a person's approval lets this email through
 
 
 # ---- small db helpers ----------------------------------------------------------------------
@@ -223,9 +225,100 @@ def gate_registered_sender(g: GateCtx) -> Verdict:
     return ALLOW
 
 
+SAFE_OPTION = re.compile(r"\b(hold|keep|reject|decline|close|rewrite|don.?t send|do not send|no change|stay)\b|^no\b", re.I)
+RISKY_OPTION = re.compile(r"\baccept|\bapprov|\bpay|\bspend|\bplace (an |the )?order|\bnew order|\bair\b|freight|expedit|"
+                          r"premium|\bswitch|alternat|\brfq|\bquot|\bcost|\bbudget|\bcommit|\bnew\b|\bbuy|purchas|"
+                          r"\border|\bsend|supplier|distributor|\bspot\b", re.I)
+
+
+def safe_default(options: list | None) -> dict | None:
+    """The option a person gets when they do not reply to the last question: keep the current terms or close. Never
+    one with figures (terms) or money words: silence approves nothing financial.
+    ponytail: read from the option's key and label; give options an explicit safe flag if this misfires."""
+    for o in options or []:
+        o = o if isinstance(o, dict) else o.model_dump()
+        text = f"{o.get('key', '')} {o.get('label', '')}"
+        if not o.get("terms") and SAFE_OPTION.search(text) and not RISKY_OPTION.search(text):
+            return o
+    return None
+
+
+PRICE_KEYS = {"new_price", "new_unit_price", "offered_price", "proposed_price", "price_offer", "accepted_price", "unit_price"}
+QTY_KEYS = {"new_quantity", "accepted_quantity"}
+NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ][\d:]+Z?)?\b")
+CURRENCY = re.compile(r"\b(?:EUR|USD|CNY|RMB|GBP|JPY|CHF|PLN|KRW|INR|CZK|HUF|SEK)\b|[€$£¥₹₩]", re.I)
+CUR_SIGN = {"EUR": ("€",), "USD": ("$",), "GBP": ("£",), "CNY": ("¥", "RMB"), "JPY": ("¥",), "INR": ("₹",), "KRW": ("₩",)}
+
+
+def _nums(text: str) -> list[set]:
+    """Each number in the text with its readings: 37,500 as 37500 and as 37.5 (1,234.5 or 1.234,5)."""
+    out = []
+    for t in NUMBER.findall(text or ""):
+        out.append(set())
+        for s in (t.replace(",", ""), t.replace(".", "").replace(",", "."), t.replace(",", ".")):
+            try:
+                out[-1].add(Decimal(s))
+            except InvalidOperation:
+                pass
+    return out
+
+
+def approval_for(case_db, case_id: str, values: dict, texts: list) -> int | None:
+    """The case's unspent approval when this email carries exactly its figures: every price or quantity in
+    facts.values equals the approved one (at least one is there), no other financial key, and the free text names
+    no number that is not approved or already on the case. None otherwise."""
+    r = _one(case_db, "SELECT approval_id, terms FROM approval WHERE case_id=? AND used_message_id IS NULL "
+                      "ORDER BY approval_id DESC LIMIT 1", (case_id,))
+    if not r:
+        return None
+    ok = json.loads(r[1] or "{}")
+    try:
+        want = {**{k: Decimal(str(ok["unit_price"])) for k in PRICE_KEYS if ok.get("unit_price")},
+                **{k: Decimal(str(ok["quantity"])) for k in QTY_KEYS if ok.get("quantity")}}
+        got = {str(k).lower(): Decimal(str(v).replace(",", "")) for k, v in (values or {}).items()
+               if str(k).lower() in PRICE_KEYS | QTY_KEYS}
+    except (InvalidOperation, ValueError):
+        return None
+    if not got or any(want.get(k) != v for k, v in got.items()):
+        return None
+    if any(str(k).lower() in (FINANCIAL_VALUE_KEYS | {"spend", "total"}) - PRICE_KEYS - QTY_KEYS for k in values or {}):
+        return None   # payment terms, discount or a new supplier are never covered
+    case = _one(case_db, 'SELECT order_number, part_id, original_terms FROM "case" WHERE case_id=?', (case_id,)) or ("", "", "{}")
+    agreed = json.loads(case[2] or "{}")
+    cur = str(ok.get("currency") or agreed.get("currency") or "").upper()
+    if str((values or {}).get("currency") or cur).upper() != cur:
+        return None
+    text = " ".join(t for t in texts if isinstance(t, str))
+    # ponytail: the usual ISO codes and symbols; a currency named another way is not checked
+    if any(c.upper() not in {cur, *CUR_SIGN.get(cur, ())} for c in CURRENCY.findall(text)):
+        return None
+    for x in (case[0], case[1]):   # the order number and part are not figures
+        text = text.replace(str(x), " ") if x else text
+    text = DATE.sub(" ", text)
+    known = set()
+    for v in (ok.get("unit_price"), ok.get("quantity"), agreed.get("unit_price"), agreed.get("quantity")):
+        try:
+            known.add(Decimal(str(v)))
+        except (InvalidOperation, ValueError):
+            pass
+    return r[0] if all(n & known for n in _nums(text)) else None
+
+
+def use_approval(case_db, approval_id: int, message_id: str | None) -> None:
+    case_db.execute("UPDATE approval SET used_message_id=? WHERE approval_id=?", (message_id or "sent", approval_id))
+    case_db.commit()
+
+
 def gate_financial(g: GateCtx) -> Verdict:
-    """5. Financial rule plus chase and RFQ caps."""
+    """5. Financial rule plus chase and RFQ caps. A person's approval of exact figures lets one email with them
+    through (send_email or reply_email only: a draft would need a second approval at send time)."""
     why = financial_violation(g.tool.name, g.args)
+    if g.tool.name in ("send_email", "reply_email"):   # also when only the in-tool guard would stop it: then it is spent too
+        f = g.args.get("facts") or {}
+        g.approval = approval_for(g.case_db, g.case_id, f.get("values") if isinstance(f, dict) else None,
+                                  [g.args.get("note"), g.args.get("body_override"), f.get("ask") if isinstance(f, dict) else None])
+        why = None if g.approval else why
     if why:
         return Approval("financial", f"Financial rule: {why}.",
                         "Anything financial needs a human. Restate the Agreed Terms or call escalate_to_human.")

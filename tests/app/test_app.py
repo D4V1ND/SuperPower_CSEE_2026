@@ -285,25 +285,151 @@ def test_escalations_are_emailed_to_the_right_colleague_and_their_reply_decides(
     thread = c.get(f"/api/cases/{cid}").json()["messages"]
     assert [(x["direction"], x["contact"]["name"]) for x in thread if x["contact"]] == [("out", "Bo Buyer"), ("in", "Bo Buyer")]
 
-    # a draft: "2" plus words sends it back to the agent to rewrite
+    # the stopper's draft and its open question went out together as two numbered points; each answer applies on its own
     ask_draft = mail.sent[0]
-    assert col.read_answers(con, [reply(ask_draft, "2. mention the partial delivery")], root, apply)[0]["did"] == "rewrite"
-    assert cs.get_case(con, sid)["state"] == "reply_received"
-    # the fixture's open question is asked next; the words answer it and hand the case back
+    assert "1. Approve an email" in ask_draft.body and "2. Question" in ask_draft.body and "(reply in your own words)" in ask_draft.body
+    did = col.read_answers(con, [reply(ask_draft, "1b mention the partial delivery\n2 Yes, 450 is fine for now.")], root, apply)
+    assert did[0]["did"] == "1:rewrite, 2:answered" and cs.get_case(con, sid)["state"] == "reply_received"
+    assert [q["answer"] for q in cs.list_questions(con, sid)] == ["Yes, 450 is fine for now.", "mention the partial delivery"]
+    # a question with options: the number picks the answer
+    cs.add_question(con, sid, "Split the delivery?", options=["Yes, split it", "No, one delivery"])
     cs.transition(con, sid, "awaiting_human", actor="agent:a1", human_reason="question", note="asks", pending_action={})
     [qid] = col.ask_open(con, mail, "agent@acme.test", root)
-    assert col.read_answers(con, [reply(mail.sent[-1], "Yes, 450 is fine for now.")], root, apply)[0]["did"] == "answered"
-    assert cs.list_questions(con, sid)[0]["answer"] == "Yes, 450 is fine for now." and cs.get_case(con, sid)["state"] == "reply_received"
-    # a pause with no options: a stale reply to the old question does nothing, free words are directions
+    assert "1. Yes, split it" in mail.sent[-1].body and "Reply 1 or 2." in mail.sent[-1].body
+    assert col.read_answers(con, [reply(mail.sent[-1], "2")], root, apply)[0]["did"] == "answered"
+    assert cs.list_questions(con, sid)[-1]["answer"] == "No, one delivery" and cs.get_case(con, sid)["state"] == "reply_received"
+    # the third question to people (a pause): a pause has no safe default, so silence never closes it. A stale reply
+    # does nothing, free words are directions
     cs.transition(con, sid, "awaiting_human", actor="system", human_reason="escalation", note="stuck",
                   pending_action={"escalation": "made no progress: all quotes declined"})
     [pause] = col.ask_open(con, mail, "agent@acme.test", root)
     assert pause.startswith("P") and "all quotes declined" in mail.sent[-1].body
+    assert "last question" not in mail.sent[-1].body and col.pending(con, cs.get_case(con, sid)).get("default") is None
     old = {**reply(mail.sent[-2], "also 2"), "subject": "Re: " + mail.sent[-2].subject}
     assert col.read_answers(con, [old], root, apply)[0]["did"] is None and cs.get_case(con, sid)["state"] == "awaiting_human"
     assert col.read_answers(con, [reply(mail.sent[-1], "Ask Pune Diecast for a quote.")], root, apply)[0]["did"] == "continue"
     assert cs.get_case(con, sid)["state"] == "reply_received"
     assert cs.list_questions(con, sid)[-1]["answer"] == "Ask Pune Diecast for a quote."
+    # stuck again: the 4th time is handed over, not emailed, and the card takes the directions
+    sent = len(mail.sent)
+    cs.transition(con, sid, "awaiting_human", actor="system", human_reason="escalation", note="stuck",
+                  pending_action={"escalation": "made no progress: no quote"})
+    assert col.ask_open(con, mail, "agent@acme.test", root) == [] and len(mail.sent) == sent
+    card = next(n for n in c.get("/api/inbox").json()["needs"] if n["case_id"] == sid)
+    assert card["handover"] and card["pause_key"]
+    assert c.post(f"/api/cases/{sid}/questions/{card['pause_key']}", json={"answer": "Call Pune Diecast."}).json()["did"] == "continue"
+    assert cs.get_case(con, sid)["state"] == "reply_received"
+
+
+def test_people_are_asked_at_most_three_times_and_silence_never_approves_money(env):
+    c, b, m = env
+    from datetime import datetime, timedelta, timezone
+    from app import colleagues as col
+    from toolkit.transport import InMemoryTransport
+    root, cid = b["root"], b["other"]
+    (root / "context").mkdir()
+    (root / "context" / "contacts.csv").write_text("name,role,email\nDr. Ann Head,Head of Procurement,ann@x.test\n")
+    for f in (col.contacts, col.responders, col.categories, col.limits):
+        f.cache_clear()
+    con, mail, apply = cs.connect(os.environ["CASE_DB"]), InMemoryTransport(), lambda *a: m.apply_reply(None, *a)
+    accept = {"key": "accept", "label": "Accept 11.00 EUR", "consequence": "", "terms": {"unit_price": "11.00", "currency": "EUR"}}
+    hold = {"key": "hold", "label": "Hold the agreed 10.00 EUR", "consequence": ""}
+    air = {"key": "air", "label": "Book air freight", "consequence": "costs 4,000 EUR"}
+
+    def escalate(eid, options):
+        con.execute("insert into escalation(escalation_id, case_id, reason, brief, options, owner, created_at) values "
+                    "(?, ?, 'changed_conditions', 'Price up to 11.00.', ?, 'head_of_procurement', 'x')", (eid, cid, json.dumps(options)))
+        cs.transition(con, cid, "awaiting_human", actor="agent:a1", human_reason="escalation", note=eid,
+                      pending_action={"escalation_id": eid})
+        col.ask_open(con, mail, "agent@acme.test", root)
+        return col.pending(con, cs.get_case(con, cid)), mail.sent[-1]
+
+    def answer(to, words, n=[0]):
+        n[0] += 1
+        return col.read_answers(con, [{"message_id": f"<q{n[0]}>", "sender": to.to, "subject": "Re: " + to.subject,
+                                       "body": words}], root, apply)[0]["did"]
+
+    # 1: the decision and an open question go out as one email; "1b, 2a" answers both
+    cs.add_question(con, cid, "May the agent tell the Supplier the run-out day?", options=["Yes", "No"])
+    p, sent = escalate("E-1", [accept, hold])
+    assert p["round"] == 1 and "default" not in p and "2 points to decide" in sent.subject
+    assert "   a) Accept 11.00 EUR" in sent.body and "for example: 1a, 2a" in sent.body
+    assert answer(sent, "2a") == "2:answered" and cs.get_case(con, cid)["state"] == "awaiting_human"   # part of it
+    assert answer(sent, "2b\n1b") == "1:hold, 2:already answered"   # the email's numbering holds after a partial reply
+    assert cs.list_questions(con, cid)[0]["answer"] == "Yes" and cs.get_case(con, cid)["state"] == "reply_received"
+    # 2 and 3: with only money options the last question has no default, and silence changes nothing
+    p, sent = escalate("E-2", [accept, hold])
+    assert answer(sent, "1") == "accept"
+    con.execute("delete from approval")   # spent elsewhere; this test is about the questions
+    p, sent = escalate("E-3", [accept, air])
+    assert p["round"] == 3 and "default" not in p and "last question" not in sent.body
+    assert col.apply_defaults(con, apply, now=datetime(2030, 1, 1, tzinfo=timezone.utc)) == []
+    assert cs.get_case(con, cid)["state"] == "awaiting_human"
+    # with a safe option, the email says what silence chooses, and silence picks it after the wait, never the price
+    con.execute("update escalation set options=? where escalation_id='E-3'", (json.dumps([accept, hold]),))
+    con.execute("delete from message where idempotency_key like 'E-3:ask%'")
+    con.commit()
+    assert col.pending(con, cs.get_case(con, cid))["default"]["due_at"] is None   # not announced yet: never applies
+    col.ask_open(con, mail, "agent@acme.test", root)
+    assert "This is my last question on this case. With no reply by" in mail.sent[-1].body
+    assert "I'll choose 2: Hold the agreed 10.00 EUR" in mail.sent[-1].body
+    p = col.pending(con, cs.get_case(con, cid))
+    assert p["default"]["key"] == "hold"
+    due = datetime.fromisoformat(p["default"]["due_at"])
+    assert col.apply_defaults(con, apply, now=due - timedelta(minutes=1)) == []
+    [d] = col.apply_defaults(con, apply, now=due)
+    assert d["did"] == "hold" and cs.get_case(con, cid)["state"] == "reply_received"
+    assert not con.execute("select * from approval").fetchall()
+    card_round = next(n for n in c.get("/api/inbox").json()["needs"] if n["case_id"] == b["stopper"])["round"]
+    assert card_round == 1
+    # 4: not asked. The case is handed over with what is known and what is open; nobody is emailed
+    before = len(mail.sent)
+    p, _ = escalate("E-4", [accept, hold])
+    assert p["kind"] == "handover" and len(mail.sent) == before
+    assert "Known so far:" in p["text"] and "Hold the agreed 10.00 EUR" in p["text"] and "Still open:" in p["text"]
+    assert con.execute("select tool from audit_log where case_id=? and decision='transition' order by seq desc", (cid,)).fetchone()[0] == "question_cap"
+    card = next(n for n in c.get("/api/inbox").json()["needs"] if n["case_id"] == cid)
+    assert card["handover"].startswith("The agent asked people 3 times") and card["escalation"]["options"]   # decide in the app
+    assert col.apply_defaults(con, apply, now=datetime(2030, 1, 1, tzinfo=timezone.utc)) == []
+
+
+def test_a_price_approval_by_email_must_be_within_the_approvers_limit(env):
+    c, b, m = env
+    from app import colleagues as col
+    from toolkit.transport import InMemoryTransport
+    root, cid = b["root"], b["other"]
+    (root / "context").mkdir()
+    (root / "context" / "contacts.csv").write_text("name,role,email\nDr. Ann Head,Head of Procurement,ann@x.test\n"
+                                                   "Bo Buyer,Senior Buyer (Cables),bo@x.test\n")
+    (root / "context" / "policy.md").write_text("## Approval limits per order (EUR)\n\n| Buyer | < 50,000 |\n"
+                                                "| Category Lead | < 500,000 |\n| Head of Procurement | < 2,000,000 |\n")
+    (root / "parts.csv").write_text("part_id,category\nP-1005,Cables\n")
+    for f in (col.contacts, col.responders, col.categories, col.limits):
+        f.cache_clear()
+    assert col.limit(root, "Senior Buyer (Cables)") == 50_000 and col.approver(root, 60_000) == "Head of Procurement"
+    con = cs.connect(os.environ["CASE_DB"])
+    terms = {"unit_price": "11.00", "currency": "EUR", "quantity": "10000"}   # 110,000 EUR: above a buyer's 50,000
+    con.execute("insert into escalation(escalation_id, case_id, reason, brief, options, owner, created_at) values "
+                "('E-1', ?, 'changed_conditions', 'Price up.', ?, 'senior_buyer', 'x')",
+                (cid, json.dumps([{"key": "accept", "label": "Accept 10000 at 11.00 EUR", "consequence": "", "terms": terms},
+                                  {"key": "hold", "label": "Hold 10.00 EUR", "consequence": ""}])))
+    cs.transition(con, cid, "awaiting_human", actor="agent:a1", human_reason="escalation", note="price",
+                  pending_action={"escalation_id": "E-1"})
+    mail, apply = InMemoryTransport(), lambda *a: m.apply_reply(None, *a)
+    reply = lambda to, n: {"message_id": f"<r{n}>", "sender": to.to, "subject": "Re: " + to.subject, "body": "1"}
+    asks = lambda: [x for x in mail.sent if "(E-1)" in x.subject]   # the fixture's other case holds a draft
+    col.ask_open(con, mail, "agent@acme.test", root)
+    assert [x.to for x in asks()] == ["bo@x.test"]
+    assert col.read_answers(con, [reply(asks()[0], 1)], root, apply)[0]["did"] == "above_limit: needs Head of Procurement"
+    assert cs.get_case(con, cid)["state"] == "awaiting_human" and not con.execute("select * from approval").fetchall()
+    col.ask_open(con, mail, "agent@acme.test", root)                     # the decision moves up to who may approve it
+    assert [x.to for x in asks()] == ["bo@x.test", "ann@x.test"]
+    assert col.read_answers(con, [reply(asks()[-1], 2)], root, apply)[0]["did"] == "accept"
+    a = con.execute("select * from approval").fetchone()
+    assert (a["role"], json.loads(a["terms"]), a["escalation_id"]) == ("Head of Procurement", terms, "E-1") and a["reply_message_id"]
+    assert cs.get_case(con, cid)["state"] == "reply_received" and "23.10" not in cs.list_questions(con, cid)[-1]["answer"]
+    assert '"unit_price": "11.00"' in cs.list_questions(con, cid)[-1]["answer"]
+
 
 def test_settings_save_sign_off_and_keep_the_token_secret(env, tmp_path, monkeypatch):
     c, b, m = env

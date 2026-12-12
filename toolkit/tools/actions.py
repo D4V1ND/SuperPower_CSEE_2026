@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field
 
 from toolkit import casestore as cs
+from toolkit import policy as P
 from toolkit.core import ErrorCode, ToolContext, ToolError, tool
 from toolkit.transport import OutboundMail, case_token, with_case_token
 
@@ -257,6 +258,8 @@ def _financial_guard(ctx: ToolContext, case: dict, template: str, facts: EmailFa
     ex = cl.get("extracted") or {}
     fin_inbound = bool(ex.get("price_changed") or ex.get("quantity_changed"))
     text = " ".join(t for t in texts if t)
+    if P.approval_for(_con(ctx), case["case_id"], facts.values, [*texts, facts.ask]):
+        return   # a person approved exactly these figures; the manager spends the approval once it is sent
     if template in ("accept", "counter") and (fin_change or fin_inbound):
         raise ToolError(ErrorCode.NEEDS_APPROVAL, "needs_escalation: accept or counter is blocked for financial changes",
                         hint="Call escalate_to_human (reason changed_conditions). Restating Agreed Terms is allowed.")
@@ -498,6 +501,10 @@ class Option(BaseModel):
     label: str
     consequence: str
     cost_delta: Decimal | None = None
+    terms: dict[str, str] | None = Field(None, description=(
+        "For an option that accepts new terms: the exact figures, e.g. {'unit_price': '23.10', 'currency': 'EUR'}, "
+        "plus 'quantity' or 'date' if they change; the label must show them ('Accept 23.10 EUR'). A person's choice "
+        "lets exactly one email with these figures through."))
 
 
 class Escalation(BaseModel):
@@ -530,7 +537,21 @@ def escalate_to_human(ctx: ToolContext,
         raise ToolError(ErrorCode.INVALID_INPUT, "options must not be empty")
     if recommended is not None and recommended not in {o.key for o in options}:
         raise ToolError(ErrorCode.INVALID_INPUT, "recommended must be one of the option keys")
+    for o in options:   # a person approves what the label says, and the approval stores the figure
+        if not o.terms and {"price_changed", "quantity_changed"} & set(flags) and re.search(r"accept", f"{o.key} {o.label}", re.I):
+            raise ToolError(ErrorCode.INVALID_INPUT, f"option {o.key} accepts new terms but carries no figures",
+                            hint="Give it terms, e.g. {'unit_price': '23.10', 'currency': 'EUR'}, and show them in the label.")
+        if o.terms and not all(re.fullmatch(r"\d+(\.\d+)?", str(v)) for k, v in o.terms.items() if k != "currency"):
+            raise ToolError(ErrorCode.INVALID_INPUT, f"option {o.key}: write figures as plain numbers",
+                            hint="e.g. {'unit_price': '23.10', 'quantity': '37500'}: a dot for decimals, no thousands separator.")
+        if o.terms and not all(str(v) in o.label for k, v in o.terms.items() if k != "currency"):
+            raise ToolError(ErrorCode.INVALID_INPUT, f"option {o.key}: the label must show its exact figures",
+                            hint="e.g. label 'Accept 23.10 EUR per piece'.")
     con = _con(ctx)
+    if cs.questions_asked(con, case_id) == cs.QUESTION_CAP - 1 and not P.safe_default(options) and case["state"] != "awaiting_human":
+        raise ToolError(ErrorCode.INVALID_INPUT, "last_question: this is the last question to people on this case, "
+                        "so it must decide: add a safe option (hold the agreed terms, or close) that applies with no reply",
+                        hint="e.g. {'key': 'hold', 'label': 'Hold the agreed 22.29 EUR', 'consequence': '...'}")
     key = ctx.idempotency_key or f"{case_id}:escalate:{reason}:{ctx.round}"
     prev = con.execute("SELECT * FROM escalation WHERE case_id=? AND status='open' ORDER BY rowid DESC LIMIT 1",
                        (case_id,)).fetchone()
