@@ -19,7 +19,7 @@ const VIEWS = {
 };
 
 const ui = { cases: null, error: null, view: "active", selected: null, cursor: null, supplier: null,
-  meta: { today: null, hints: [], max_attempts: null }, plantLoaded: false, justSent: false, fresh: false, tab: "detail" };
+  meta: { today: null, hints: [], max_attempts: null }, justSent: false, fresh: false, tab: "places" };
 
 export async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
@@ -85,6 +85,9 @@ function renderAttention() {
   const n = Object.fromEntries(Object.entries(VIEWS).map(([k, v]) => [k, all.filter(v.test).length]));
   const tile = (k, sub, tone = "") => `<button class="tile ${tone} ${ui.view === k ? "on" : ""} ${n[k] ? "" : "zero"}" data-view="${k}" title="${VIEWS[k].title}">
       <span class="n">${ui.cases ? n[k] : "–"}</span><span class="l">${VIEWS[k].title}</span><span class="ls">${VIEWS[k].short}</span><span class="s">${sub}</span></button>`;
+  const badge = $("#cases-n");
+  badge.textContent = ui.cases ? n.drafts + n.human || "" : "";
+  badge.hidden = !badge.textContent;
   $("#attention").innerHTML =
     tile("drafts", "Waiting for your OK to send", n.drafts ? "accent" : "") +
     tile("human", "Questions and escalations", n.human ? "warn" : "") +
@@ -152,7 +155,9 @@ export function filterSupplier(id, name) {
   ui.supplier = { id, name };
   if (ui.view === "closed") ui.view = "active";
   renderAttention(); renderBoard();
+  showTab("cases");
 }
+export const getCases = () => ui.cases || [];
 
 function moveCursor(step) {
   const rows = visibleRows();
@@ -165,10 +170,14 @@ function moveCursor(step) {
 
 document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest("input, textarea, select")) return;
-  if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); moveCursor(1); }
-  else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); moveCursor(-1); }
-  else if (e.key === "Enter" && ui.cursor && !e.target.closest("button, a")) { e.preventDefault(); openCase(ui.cursor); }
-  else if (e.key === "Escape" && ui.supplier) { ui.supplier = null; renderBoard(); }
+  const listing = drawerOpen() && ui.tab === "cases";
+  if (listing && (e.key === "j" || e.key === "ArrowDown")) { e.preventDefault(); moveCursor(1); }
+  else if (listing && (e.key === "k" || e.key === "ArrowUp")) { e.preventDefault(); moveCursor(-1); }
+  else if (listing && e.key === "Enter" && ui.cursor && !e.target.closest("button, a")) { e.preventDefault(); openCase(ui.cursor); }
+  else if (e.key === "Escape" && !e.defaultPrevented) {   // plant.js takes Esc first when a location is zoomed in
+    if (ui.supplier && listing) { ui.supplier = null; renderBoard(); }
+    else if (drawerOpen()) setDrawer(false);
+  }
 });
 
 // ---- detail --------------------------------------------------------------
@@ -215,7 +224,7 @@ function detailSkeleton() {
   return `<div class="detail"><div class="skel-block w40"></div><div class="skel-block w70 tall"></div><div class="skel-block w100"></div><div class="skel-block w100 tall2"></div></div>`;
 }
 
-async function openCase(id) {
+export async function openCase(id) {
   const first = ui.selected !== id;
   ui.selected = id; ui.cursor = id;
   if (first) ui.fresh = true; // the detail card animates in only when a different case opens
@@ -398,31 +407,42 @@ $("#run").addEventListener("click", (e) => busy(e.target, async () => {
   await refresh();
 }));
 
-// ---- views ---------------------------------------------------------------
-function showTab(name) {
-  ui.tab = name;
-  document.querySelectorAll(".view").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
-  for (const p of ["detail", "plant", "data"]) $("#" + p).hidden = name !== p;
-  document.querySelector("main").classList.toggle("plant-mode", name === "plant");
-  if (name === "plant") import("./plant.js").then((m) => m.show()).then(() => (ui.plantLoaded = true))
-    .catch((e) => toast(`Plant view: ${e.message}`, true));
-  if (name === "data") loadData();
+// ---- sidebar -------------------------------------------------------------
+// The globe is the page. The sidebar opens over its left edge and holds three sections: Locations, Cases, Data.
+// A case or the data check opens the sidebar wide, because they are long.
+const drawer = $("#drawer");
+const drawerOpen = () => drawer.classList.contains("open");
+export function setDrawer(open) {
+  drawer.classList.toggle("open", open);
+  drawer.inert = !open;
+  $("#menu").setAttribute("aria-expanded", String(open));
+  $("#menu").setAttribute("aria-label", open ? "Close sidebar" : "Open sidebar");
+  document.body.classList.toggle("drawer-open", open);
 }
+export function showTab(name) {
+  ui.tab = name;
+  const section = name === "detail" ? "cases" : name;
+  document.querySelectorAll(".view").forEach((t) => t.classList.toggle("active", t.dataset.tab === section));
+  for (const p of ["places", "cases-pane", "detail", "data"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
+  drawer.classList.toggle("wide", name === "detail" || name === "data");
+  drawer.classList.toggle("mid", name === "cases");
+  if (name === "data") loadData();
+  setDrawer(true);
+}
+$("#menu").addEventListener("click", () => setDrawer(!drawerOpen()));
+$("#drawer-close").addEventListener("click", () => setDrawer(false));
 document.querySelectorAll(".view").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
+setDrawer(false);
+
+const plant = () => import("./plant.js");
 
 async function refresh() {
   await Promise.all([loadCases(), loadEvents().catch(() => {})]);
-  if (ui.plantLoaded && ui.tab === "plant") import("./plant.js").then((m) => m.show());
+  plant().then((m) => m.show()).catch((e) => toast(`Globe: ${e.message}`, true));
 }
 
-$("#detail").innerHTML = detailSkeleton();
 api("/api/meta").then((m) => {
   ui.meta = m;
   if (m.customer) { $("#customer").textContent = sentence(m.customer); $("#customer").hidden = false; }
-}).catch(() => {}).then(refresh).then(() => {
-  const first = visibleRows()[0];
-  if (first && !ui.selected) openCase(first.case_id);
-  else if (!first) $("#detail").innerHTML = ui.error ? "" : `<div class="state-msg"><b>No case selected</b>${ui.meta.hints.length
-    ? ui.meta.hints.map((h) => `<span>${hintHtml(h)}</span>`).join("") : "<span>Cases appear here once the Supplier Chaser has run.</span>"}</div>`;
-});
+}).catch(() => {}).then(refresh);
 setInterval(() => loadEvents().catch(() => {}), 8000);
