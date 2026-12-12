@@ -25,10 +25,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-import backend  # noqa: E402
-import documents  # noqa: E402
-import pipeline  # noqa: E402
-import radar  # noqa: E402
+from data_factory import backend, documents, pipeline, radar  # noqa: E402
 from agent_factory import factory, review, runner  # noqa: E402
 from toolkit import casestore as cs  # noqa: E402
 from toolkit.config import load_config  # noqa: E402
@@ -336,8 +333,8 @@ def write(p: Path, text: str):
 def made_up_customer(root: Path):
     """Brandt Pumpenwerk (made up): German ERP exports, a Polish, a German and an English Supplier, one German
     Order Confirmation PDF. Pre-written Recipes for these Layouts only, as the pipeline tests do."""
-    from test_documents import pdf
-    from test_pipeline import field, recipe
+    from tests.data_factory.test_documents import pdf
+    from tests.data_factory.test_pipeline import field, recipe
     src = root / "portal"
     write(src / "erp" / "Bestellungen.csv",
           "Bestell-Nr.;Pos.;Lieferant;Artikel;Menge;Preis;Bestelldatum;Wunschtermin;Liefertermin;Status\n"
@@ -706,7 +703,7 @@ def offline(t: Transcript, limit=None, case_id=None, keep: Path | None = None):
 
 def api_reachable() -> str | None:
     """None when the OpenAI API answers with this key, else why not. One call, up front."""
-    import sync
+    from data_factory import sync
     key = sync.env("OPENAI_API_KEY") or ""
     if not key.startswith("sk-") or len(key) < 20 or "placeholder" in key.lower() or set(key[3:]) <= {"x", "X", "."}:
         return "OPENAI_API_KEY is missing or a placeholder (put the real key in .env)"
@@ -720,7 +717,7 @@ def api_reachable() -> str | None:
 
 def live(t: Transcript, limit=None, case_id=None, send=False, wait_minutes=0):
     import time
-    import sync
+    from data_factory import sync
     from dotenv import load_dotenv
     load_dotenv(ROOT / ".env")
     if why := api_reachable():
