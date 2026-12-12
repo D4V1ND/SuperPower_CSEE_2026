@@ -35,7 +35,7 @@ def make_manager() -> ToolManager:
     """ToolManager over CLAIMS_DB (read-only) and CASE_DB, mail via SMTP/IMAP when SMTP_HOST is set, else dry run."""
     path = os.environ.get("CLAIMS_DB", "data/claims.sqlite")
     if not os.path.exists(path):
-        raise FileNotFoundError(f"{path} not found: run sync.py, pipeline.py and radar.py first, or set CLAIMS_DB")
+        raise FileNotFoundError(f"{path} not found: run data_factory.sync, data_factory.pipeline and data_factory.radar first, or set CLAIMS_DB")
     claims = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     claims.row_factory = sqlite3.Row
     cfg = load_config(os.environ.get("CUSTOMER", "acme"))

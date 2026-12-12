@@ -234,7 +234,7 @@ radar.as_of() -> date
 `UNKNOWN` verdicts set the flag and add `needs_human`. Bundles: `price_changed` -> `price_guard`, `quantity_changed` -> `quantity_guard`, `date_changed` -> delivery check; several flags -> combined bundle, and one `evaluate_offer` call covers all three.
 ## Session log
 - Verdict enums split into per-dimension `Fit`, overall `OfferFit` and `OfferAction`, so bundles switch on `action` and humans read `fit`; a numeric `score` only ranks multiple quotes.
-- `evaluate_offer` measures every offer (also another supplier's quote) against the original Order Line; `OTHER_SUPPLIER_QUOTE` can never return `ACCEPT` because switching supplier is a commit (TOOLKIT.md section 5).
+- `evaluate_offer` measures every offer (also another supplier's quote) against the original Order Line; `OTHER_SUPPLIER_QUOTE` can never return `ACCEPT` because switching supplier is a commit (docs/toolkit/README.md section 5).
 - Doubt: single time buffer in workdays may be too crude; Chase Priority may need per-Part buffers (lead time of the Part).
 - Round 2: ownership split (tolerances here, auto-accept and switch rule in doc 06); `action` is now explicitly a recommendation.
 - `BELOW_CONTRACT` sets no flag (doc 04); evaluate_offer still scores a cheaper offer `BETTER_OR_EQUAL`. Doubt: radar what-if for several deliveries is assumed, not verified.

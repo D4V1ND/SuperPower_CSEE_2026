@@ -1,6 +1,6 @@
 # 04 Case memory (round 1 draft)
 
-Scope: `case_store`, `schedule_followup`, `audit_log`, and the reply classifier output that drives the case branches (TOOLKIT.md section 11). Vocabulary follows `CONTEXT.md`.
+Scope: `case_store`, `schedule_followup`, `audit_log`, and the reply classifier output that drives the case branches (docs/toolkit/README.md section 11). Vocabulary follows `CONTEXT.md`.
 
 ## Reply labels (canonical)
 
@@ -164,7 +164,7 @@ All are `layer="memory"`. Case id is bound by the connection, so it is not an in
 
 Not agent tools (system code, same module): `case_open` (called by the Supplier Chaser with trigger and bundle), `case_append_inbound` (mail poller), `followup_tick` (scheduler), `audit_write` (called by the ToolManager around every tool call, so agents cannot skip it).
 
-`case_store` in TOOLKIT.md is the family `case_get/case_update/case_add_question/case_attach_candidates/case_set_candidate`. `update_case` in the action table is the same as `case_update` (to be merged by the registry topic).
+`case_store` in docs/toolkit/README.md is the family `case_get/case_update/case_add_question/case_attach_candidates/case_set_candidate`. `update_case` in the action table is the same as `case_update` (to be merged by the registry topic).
 
 ## 6. schedule_followup semantics
 

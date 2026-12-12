@@ -41,7 +41,7 @@ Everything under `data/` is git-ignored: Customer data never enters the repo.
 
 ## The output
 
-The examples below come from the made-up German Customer in [`test_pipeline.py`](../test_pipeline.py).
+The examples below come from the made-up German Customer in [`test_pipeline.py`](../tests/data_factory/test_pipeline.py).
 
 ### A. Recipe: one per Layout
 
@@ -155,17 +155,17 @@ What the tools in `toolkit/` read (columns as in [`docs/toolkit/01-state-tools.m
 ```powershell
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python sync.py
-.venv\Scripts\python pipeline.py
-.venv\Scripts\python radar.py
+.venv\Scripts\python -m data_factory.sync
+.venv\Scripts\python -m data_factory.pipeline
+.venv\Scripts\python -m data_factory.radar
 ```
 
 Keys go in `.env` (copy `.env.example`): `LIO_TOKEN` for `sync.py`, `OPENAI_API_KEY` for the AI steps, `OPENAI_DATA_MODEL` for the model. The offline checks need no keys:
 
 ```powershell
-.venv\Scripts\python test_pipeline.py
-.venv\Scripts\python test_sync.py
-.venv\Scripts\python test_documents.py
+.venv\Scripts\python -m pytest tests/data_factory/test_pipeline.py
+.venv\Scripts\python -m pytest tests/data_factory/test_sync.py
+.venv\Scripts\python -m pytest tests/data_factory/test_documents.py
 ```
 
 ## Known gaps

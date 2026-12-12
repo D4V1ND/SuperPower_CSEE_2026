@@ -1,6 +1,6 @@
 """Turn a Customer's files into Claims: data/portal/** (every CSV, spreadsheet sheet and PDF) -> data/claims.sqlite.
 
-    python pipeline.py
+    python -m data_factory.pipeline
 
 Each table is read through the Recipe of its Layout (data/recipes/*.json, matched by its header row, never by file
 name). A Layout without a Recipe goes to the AI: it drafts one from the header and ~25 rows, plain code applies the
@@ -25,10 +25,9 @@ from pathlib import Path
 import openpyxl
 from pydantic import BaseModel
 
-import documents
-import sync
+from data_factory import documents, sync
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 
 # The business objects: the same for every Customer. field: (kind, required, meaning)

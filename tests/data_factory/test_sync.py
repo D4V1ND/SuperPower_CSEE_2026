@@ -1,4 +1,4 @@
-"""python test_sync.py: checks sync.py against a tiny fake portal on localhost (no real data, no real portal)."""
+"""pytest tests/data_factory/test_sync.py: checks sync.py against a tiny fake portal on localhost (no real data, no real portal)."""
 import hashlib
 import json
 import tempfile
@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-import sync
+from data_factory import sync
 
 FILES = {}   # path -> bytes the fake portal serves
 BAD = set()  # paths whose download gets corrupted
@@ -75,6 +75,10 @@ def demo():
             assert e.code == 401
     srv.shutdown()
     print("test_sync: all checks passed")
+
+
+def test_sync():
+    demo()
 
 
 if __name__ == "__main__":

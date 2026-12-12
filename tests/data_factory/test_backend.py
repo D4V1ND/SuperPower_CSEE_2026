@@ -1,4 +1,4 @@
-"""python test_backend.py: the chase list, the served copy and a person's answers, on made-up Claims (no AI, no portal)."""
+"""pytest tests/data_factory/test_backend.py: the chase list, the served copy and a person's answers, on made-up Claims (no AI, no portal)."""
 import json
 import sqlite3
 import tempfile
@@ -7,10 +7,8 @@ from pathlib import Path
 from fastapi import HTTPException
 
 import app.main as app
-import backend
-import pipeline
-import radar
-from test_pipeline import no_ai
+from data_factory import backend, pipeline, radar
+from tests.data_factory.test_pipeline import no_ai
 
 T1, T2 = "2026-12-01T10:00:00+01:00", "2026-12-10T10:00:00+01:00"
 
@@ -96,6 +94,10 @@ def demo():
         except HTTPException as e:
             assert e.status_code == 400
     print("test_backend: all checks passed")
+
+
+def test_backend():
+    demo()
 
 
 if __name__ == "__main__":

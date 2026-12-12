@@ -1,6 +1,6 @@
 # 01 State tools (read-only tools over the processed data)
 
-Status: round 2. Baseline: `TOOLKIT.md` section 3. Vocabulary: `CONTEXT.md`.
+Status: round 2. Baseline: `docs/toolkit/README.md` section 3. Vocabulary: `CONTEXT.md`.
 
 ## 0. Ground rules
 
