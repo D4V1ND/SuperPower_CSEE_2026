@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import traceback
@@ -280,6 +281,11 @@ def draft_of(con, case: dict) -> Optional[dict]:
     return dict(r) if r else None
 
 
+def _running_cases() -> set:
+    """Cases whose agent is working now. Nothing runs if the runner was never loaded."""
+    return getattr(sys.modules.get("agent_factory.runner"), "RUNNING", set())
+
+
 def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool, auto: bool = False) -> dict:
     part = case.get("part_id")
     r = ro.get(part) or {}
@@ -294,6 +300,7 @@ def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool, 
         "open_questions": questions,
         "pending_draft": draft,
         "auto_run": auto,
+        "running": case["case_id"] in _running_cases(),
     }
 
 
@@ -547,7 +554,9 @@ def answer_case_question(case_id: str, qid: str, body: dict = Body(...)):
 @app.post("/api/cases/{case_id}/run")
 def run_one(case_id: str):  # sync def: FastAPI runs it in its threadpool
     cs.get_case(cases_db(), case_id)
-    from agent_factory.runner import run_case
+    from agent_factory.runner import RUNNING, run_case
+    if case_id in RUNNING:
+        raise HTTPException(409, "the agent is already running on this case")
     return run_case(case_id)
 
 

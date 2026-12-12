@@ -237,6 +237,21 @@ def test_auto_run_is_switched_per_case(env):
     assert c.get(f"/api/cases/{cid}").json()["case"]["auto_run"] is False
 
 
+def test_a_case_whose_agent_is_running_shows_running_and_refuses_a_second_run(env):
+    from agent_factory import runner
+    c, b, _ = env
+    cid = b["other"]
+    assert not next(x for x in c.get("/api/cases").json() if x["case_id"] == cid)["running"]
+    runner.RUNNING.add(cid)
+    try:
+        assert next(x for x in c.get("/api/cases").json() if x["case_id"] == cid)["running"]
+        assert c.get(f"/api/cases/{cid}").json()["case"]["running"]
+        assert c.post(f"/api/cases/{cid}/run").status_code == 409
+        assert runner._run(None, {"case_id": cid, "state": "opened", "human_reason": None}, "manual", None)["running"]
+    finally:
+        runner.RUNNING.discard(cid)
+
+
 def test_a_person_can_answer_an_escalation_in_their_own_words(env):
     c, b, _ = env
     con, cid = cs.connect(os.environ["CASE_DB"]), b["other"]
