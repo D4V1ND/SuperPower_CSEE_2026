@@ -687,9 +687,9 @@ export function showTab(name) {
 }
 $("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab)));
 $("#dash-close").addEventListener("click", () => setDash(false));
-$("#home").addEventListener("click", async () => {   // home: back to the globe; already there, fresh data
+$("#home").addEventListener("click", async () => {   // home: back to the globe; already there, refresh the page
   const zoomed = await plant().then((m) => m.isZoomed()).catch(() => false);
-  if (!dashOpen() && !zoomed) return refresh().then(() => toast("Up to date"));   // fresh data in place: a full reload made the header jump
+  if (!dashOpen() && !zoomed) return location.reload();   // on the globe: a real refresh (the header no longer animates in, so nothing jumps)
   setDash(false); plant().then((m) => m.home()).catch(() => {});
 });
 $("#needs-pill").addEventListener("click", () => showTab("overview"));
