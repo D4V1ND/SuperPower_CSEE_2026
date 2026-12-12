@@ -131,6 +131,7 @@ T: dict[str, dict[str, tuple[str, str]]] = {
 }
 SIGNATURE = {"en": "Kind regards,\n{sender}", "de": "Freundliche Grüße\n{sender}"}
 EVIDENCE_HEAD = {"en": "Evidence:", "de": "Nachweise:"}
+ENGLISH_COPY = "--- English version ---"
 CHASE_TEMPLATES = ("late_confirmation", "no_reply_followup")
 FINANCIAL_KEYS = ("new_price", "new_unit_price", "ordered_price", "payment_terms", "new_payment_terms", "spend",
                   "total", "new_supplier")
@@ -174,6 +175,8 @@ def render(template: str, lang: str, facts: EmailFacts, evidence: list[EvidenceR
     slots = _Safe(_slots(facts, extra or {}, note))
     subject = with_case_token(subj_t.format_map(slots), case_id)
     body = body_override if body_override else body_t.format_map(slots)
+    if used != "en" and not body_override:     # suppliers read their language; the Customer's team reads English
+        body = f"{body}\n\n{ENGLISH_COPY}\n{T[template]['en'][1].format_map(slots)}"
     body = re.sub(r"[ \t]+", " ", body).strip()
     if "(not specified)" in body:
         checks.append("missing_slots")

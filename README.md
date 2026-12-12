@@ -38,145 +38,86 @@ The agent acts on its own for routine chasing. It never agrees to a price, cance
 
 ### Case lifecycle
 
+A case lives in `cases.sqlite` (`toolkit/casestore.py`, design in [docs/toolkit/04-case-memory.md](docs/toolkit/04-case-memory.md)):
+
 ```
-           detect
-             │
-             ▼
-   ┌──────► OPEN ──draft──► REVIEW ──approved──► CONTACTED ──reply──► PARSED ──review──┐
-   │                          │ rejected → redraft      │ no reply by deadline         │
-   │                          ▼                         ▼                              ▼
-   │                        OPEN                     FOLLOW_UP (attempt n+1)     RESOLVED / ESCALATED
-   └──────────────────────────────────────────────── attempt < max ◄──┘
-                                                     attempt = max ──► ESCALATED
+detect ──► opened ──send──► awaiting_reply ──reply──► reply_received ──► closed (outcome)
+              │                  │ no reply: scheduled follow-up            │
+              │                  ▼                                          ▼
+              └──────────► awaiting_human ◄──── money, unclear reply, review rejected
+                                 │
+                                 └──► sourcing (alternative supplier) ──► closed
 ```
 
-Defaults: up to **5** attempts, follow-up after **2 business days** without an answer, sooner when days of cover are short. All values live in config.
+Follow-up cadence, attempt limits and working hours come from the Customer's config (`toolkit/config/<customer>.yaml`).
 
 ## Architecture
 
+One implementation per layer. Each layer reads the one below it and nothing else.
+
 ```
-  Lio portal API ─┐                                              ┌─► Email (send / receive)
-  Supplier emails ├─► DATA FACTORY ──► Store ──► AGENT FACTORY ──┼─► Case updates
-  PDFs, scans    ─┘    loaders +        cases,     spec → agent   └─► Escalation briefs
-                       generic records  messages   ReAct loop
-                                          ▲        + reviewer
-                                          │             │
-                                          └──── TOOLS ◄─┘
-                                                     │
-                                          UI (FastAPI + web, 3D plant view)
-```
-
-Each box is one owner and one folder. They talk through the data shapes below, not through each other's internals.
-
-### Data shapes
-
-These are the shared contract. Change them only by agreement.
-
-```python
-Supplier     { supplier_id, name, country, language, contact_name, contact_email, lead_time_days }
-OrderLine    { po_number, po_line, supplier_id, material_id, quantity, unit_price, currency,
-               order_date, requested_date, promised_date, status, buyer }
-Confirmation { po_number, po_line, confirmed_date, confirmed_qty, confirmed_price,
-               source_doc, language }
-Shipment     { shipment_id, po_numbers[], material_ids[], mode, etd, eta, status, updated_at }
-StockCover   { material_id, usable_qty, daily_need, days_of_cover }
-
-ChaseCase    { case_id, po_number, po_line, supplier_id, material_id,
-               reason: missing_confirmation | date_slip | no_shipment | past_due | doc_mismatch,
-               priority: float,              # lower days of cover → higher priority
-               state: open | review | contacted | follow_up | parsed | resolved | escalated,
-               attempts: int, next_action_at, owner_email, evidence: [Evidence] }
-Message      { message_id, case_id, direction: out | in, to, subject, body, language,
-               sent_at, parsed: { date?, qty?, price?, reason? } }
-Evidence     { source_doc, field, value, observed_at }
+  Lio portal ──► sync.py ──► pipeline.py + documents.py ──► radar.py ──► claims.sqlite
+                 mirror      Recipes → Claims; PDFs → Claims   resolve      order_state, shipment_state,
+                                                                            order_confirmation, run_out, conflicts
+                                                                    │
+                                                                    ▼
+                         toolkit/  state · judgment · action · case tools, ToolManager bundles + gates
+                                                                    │
+                                                                    ▼
+                         agent_factory/  detect → one case per Order Line → bundle agent (Agents SDK) → review → send
+                                                                    │
+                                                                    ▼
+                         app/ + web/  case board, case detail, Data health, 3D plant view
 ```
 
-Every fact the agent states must point to an `Evidence` record. That is what the reviewer checks and what the UI shows on click.
+- **Words.** [CONTEXT.md](CONTEXT.md) defines Part, Order Line, Run-out Day, Line Stopper, Claim and the rest. Code and UI use them.
+- **Evidence.** Every value an agent states comes from a Claim with its source file and row. The review step checks emails against it, and the UI links each fact to its file.
 
 ## Components and owners
 
-### 1. Data Factory. **Owner: Davin**
+### 1. Data. **Owner: Davin**
 
-Turns every source into the generic records above, so agents never see raw CSVs, PDFs or emails.
+`sync.py`, `pipeline.py`, `documents.py`, `radar.py`. See [docs/architecture.md](docs/architecture.md).
 
-As built so far (sync, Recipes, Claims, Shortage Radar): see [docs/architecture.md](docs/architecture.md).
+- Tables are read through AI-written Recipes found by content (ADR 0001). PDFs are sorted and read once per fingerprint.
+- Raw Claims live in `claim_<object>` tables. `radar.py` resolves them, newest Claim wins (ADR 0002), into the tables the toolkit reads.
+- Rows we refuse to trust go to the Needs-a-Look List. Nothing is guessed.
 
-- **Sources.** The portal API (`/api/v1/files`, `/api/v1/archive.zip`), CSV exports (two order formats), XLSX trackers, PDFs and scans, inbound email.
-- **Loader contract.** Each loader has two steps: `fetch()` gets raw bytes, `parse()` returns records. Loaders are registered in one explicit list and run in order; a later loader may read an earlier one's output.
-- **Extraction.** Text-based files are parsed in code. PDFs, scans and foreign-language documents go through an OpenAI vision/structured-output call that returns the target record type, with the source path kept as evidence.
-- **Sync.** `sync.py` pulls the portal on a schedule and is idempotent: re-running on the same data changes nothing. New or changed files produce new records; nothing is hand-patched.
-- **Rule.** Build for data we have not seen. No per-file or per-supplier special cases.
+### 2. Tools. **Owner: Chia**
 
-### 2. Agent Factory. **Owner: Jackson**
+`toolkit/`. See [TOOLKIT.md](TOOLKIT.md) and [docs/toolkit/](docs/toolkit/).
 
-Creates agents from a declarative spec and runs them. One shared loop, many agents.
+- Tools in four layers: state (reads), judgment (checks), action (email, RFQ, escalate), cases (memory).
+- The ToolManager gives each agent one bundle per trigger (`toolkit/bundles.yaml`) and gates every call. Anything financial needs a human.
+- Mail goes through a transport: dry run by default, SMTP/IMAP when `SMTP_HOST` is set. Also served over MCP.
 
-- **Agent spec.** An agent is config, not a subclass:
-  - `name`, `model`, `instructions` (prompt template)
-  - `context`: which records and case fields are rendered into the prompt
-  - `tools`: the explicit list this agent may call
-  - `max_turns`, `output_type` (a typed result, e.g. a drafted email or a parsed reply)
-  - optional `before` / `after` hooks for custom logic
-- **Loop.** ReAct: think → call tool → observe, until the model returns its typed output or hits `max_turns`. Built on the OpenAI SDK.
-- **Reviewer.** A separate review agent approves or rejects with a reason. Deterministic checks run first and can reject without a model call:
-  - every date, quantity and price in an email matches an `Evidence` record
-  - the recipient is the supplier's registered contact
-  - the language matches the supplier's preferred language (English copy included)
-  - no commitment on price, cancellation or money
-  - attempt count and cadence are within limits
+### 3. Agent framework. **Owner: Jackson**
 
-  A rejection goes back to the drafting agent once; a second rejection escalates the case.
-- **Agents for this product.**
-  - `chaser`: drafts the first email or a follow-up for one case.
-  - `reply_reader`: turns an inbound email or attachment into `Message.parsed`.
-  - `escalator`: writes a short brief for the person at the customer who owns the case when it escalates.
-  - `reviewer`: gates the three above.
-- **Guards.** Hard step cap per run, per-tool call counts, and a hook before each tool call that can block it and return the reason to the model.
-- **Tracing.** Every run logs its steps, tool calls, review decisions and cost, keyed by `case_id`.
+`agent_factory/`, on the OpenAI Agents SDK.
 
-### 3. Tools. **Owner: Chia**
-
-Each tool has a **definition** the model sees and an **implementation** the runtime calls. They are kept apart so a tool can be mocked in tests and swapped (API, MCP server or local function) without touching the agent.
-
-- **Definition.** Name, one-line purpose, typed parameters with descriptions, return shape. The schema is generated from type hints and the docstring.
-- **Implementation.** A plain function. It never raises to the model: it returns `{"ok": true, "data": ...}` or `{"ok": false, "error": "..."}`.
-- **Registry.** One explicit list. Each agent spec picks from it.
-- **First tools.**
-
-  | Tool | Purpose |
-  |---|---|
-  | `get_case(case_id)` | Case with its order line, supplier, evidence and message history |
-  | `get_order_line(po_number, po_line)` | Order facts and their sources |
-  | `get_stock_cover(material_id)` | Usable stock and days of cover |
-  | `get_supplier(supplier_id)` | Contact, language, lead time, contract terms |
-  | `find_documents(po_number)` | Confirmations, delivery notes and notices for an order |
-  | `send_email(case_id, to, subject, body)` | Sends from a registered sender; only callable after review approval |
-  | `read_inbox(since)` | New inbound messages, matched to cases by order number or thread |
-  | `update_case(case_id, state, fields)` | Records the outcome; validated against the state machine |
-  | `escalate(case_id, brief)` | Routes to the owner the approval policy names |
+- **Agent = spec.** `AgentSpec(name, instructions, output_type, bundle, max_turns, model)`, one per bundle in `specs.py`. The factory builds an SDK Agent whose tools are exactly its bundle, routed through `ToolManager.call`.
+- **Detect.** Finds triggers with the judgment tools and opens one case per Order Line, idempotently. Chase Priority puts Line Stoppers first, then the earliest Run-out Day.
+- **Review.** Deterministic checks on every outgoing mail before it leaves: facts match the data, the recipient is the Supplier's known address, an English copy is included, no commitments. A rejection sends nothing and hands the case to a person.
+- **Runner.** `python -m agent_factory.runner [--limit N] [--case ID]` reads inbound mail, detects, runs due cases and follow-ups.
 
 ### 4. UI and 3D. **Owner: Wen**
 
-The buyer's view of what the agent is doing, built on the FastAPI backend.
+`app/` (FastAPI) and `web/` (no build step, three.js globe from `globes/`).
 
-- **Case board.** Open cases by priority: reason, supplier, days of cover, attempt count, next action time.
-- **Case detail.** The email thread, the parsed facts, and the evidence behind each fact, one click from the source document.
-- **Controls.** Run now, approve or edit a draft, take over a case, close it.
-- **3D plant view.** A view of the plant and inbound flows: parts as stock levels, shipments moving along their routes, cases glowing where a line is at risk.
-- **Rule.** Every number on screen comes from the store. No mock data.
+- **Cases.** Board in Chase Priority order with the Run-out Day and Line Stoppers; case detail with the thread, questions, held drafts, evidence links and the audit trail. Human actions go through the case store as `human`.
+- **Data.** Conflicts and the Needs-a-Look List: the Customer's data health check.
+- **Plant.** The globe with Suppliers, lanes and Parts by Run-out Day.
+- **Rule.** Every number on screen comes from `claims.sqlite` or `cases.sqlite`. No mock data.
 
-## Repository layout (planned)
-
-The code built so far (`sync.py`, `pipeline.py`, `radar.py`) still sits in the root.
+## Repository layout
 
 ```
-data_factory/   loaders, extraction, sync.py           (Davin)
-agent_factory/  agent specs, runner, reviewer          (Jackson)
-tools/          definitions + implementations          (Chia)
-app/            FastAPI routes                         (Wen, Jackson)
-web/            frontend and 3D view                   (Wen)
-data/           Acme data, git-ignored
-docs/CONTRACT.md  the names the packages share
+sync.py, pipeline.py, documents.py, radar.py   data                 (Davin)
+toolkit/                                       tools, bundles, case store, MCP   (Chia)
+agent_factory/                                 agent specs, detect, review, runner (Jackson)
+app/, web/, globes/                            API, UI, 3D           (Wen)
+tests/, test_*.py                              made-up Customers only
+data/                                          Customer data, git-ignored
 ```
 
 The agent package is `agent_factory/`, not `agents/`, because `agents` is the import name of the OpenAI Agents SDK.
@@ -186,6 +127,9 @@ The agent package is `agent_factory/`, not `agents/`, because `agents` is the im
 ```bash
 cp .env.example .env    # fill in LIO_TOKEN and OPENAI_API_KEY
 uv venv && uv pip install -r requirements.txt
+python sync.py && python pipeline.py && python radar.py   # build data/claims.sqlite
+python -m agent_factory.runner --limit 5                  # one chase cycle
+uvicorn app.main:app                                      # UI on http://localhost:8000
 ```
 
 The Acme data lives in `data/` and is git-ignored. Lio's rules: use it only for this hackathon and never share it outside the team.

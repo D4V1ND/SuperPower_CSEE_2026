@@ -1,243 +1,238 @@
-"""The chase loop: read replies, detect cases, chase or escalate the due ones."""
+"""The Supplier Chaser loop on the toolkit: read replies into cases, detect, run due cases in Chase Priority order.
+
+    python -m agent_factory.runner [--limit N] [--case ID]
+
+The toolkit owns case states, gates, templates, follow-up scheduling and case memory. This module only decides
+which case runs when, with which agent, and makes sure every run leaves the case in a state that moves on:
+an agent run that ends without progress hands the case to a person.
+"""
 from __future__ import annotations
 
 import argparse
 import json
 import os
-from datetime import date, datetime, time, timezone
-from pathlib import Path
-from typing import Callable, Optional
+import sqlite3
+from collections import Counter
+from datetime import timedelta
+from email.utils import parseaddr
 
-from agent_factory import config, factory, review
-from agent_factory.detect import detect_cases
-from agent_factory.specs import CHASER, ESCALATOR, REPLY_READER, EmailDraft, ReplyVerdict
-from data_factory.models import CaseState, ChaseCase, Message, OrderLine, StockCover, Supplier
-from data_factory.store import Store
-from tools import impl
-from tools.context import ToolContext
+from agent_factory import detect as detect_mod
+from agent_factory import factory, review
+from agent_factory.specs import REPLY_READER, CaseOutcome, spec_for
+from toolkit import casestore as cs
+from toolkit import data
+from toolkit.config import load_config
+from toolkit.manager import ESCALATE, ToolManager, build_manager
+from toolkit.runner import Session
+from toolkit.session_log import SessionLog
+from toolkit.transport import DryRunTransport, InboundMail, SmtpImapTransport, parse_case_token
 
-CHASEABLE = {CaseState.open, CaseState.follow_up}
-
-
-def make_context(store: Optional[Store] = None) -> ToolContext:
-    from tools.email_io import make_mailer
-
-    today = date.fromisoformat(os.environ["SUPERPOWER_TODAY"]) if os.environ.get("SUPERPOWER_TODAY") else date.today()
-    return ToolContext(
-        store=store or Store(os.environ.get("SUPERPOWER_DB", "superpower.db")),
-        data_root=Path(os.environ.get("DATA_ROOT", "data/acme")),
-        mailer=make_mailer(),
-        today=today,
-    )
+INBOX_LOOKBACK_DAYS = 14          # inbound mail is deduped per case, so re-reading a window is safe
+RUNNABLE = ("opened", "reply_received")
 
 
-def _json(model) -> str:
-    return model.model_dump_json() if model is not None else "(none on file)"
+def make_manager() -> ToolManager:
+    """ToolManager over CLAIMS_DB (read-only) and CASE_DB, mail via SMTP/IMAP when SMTP_HOST is set, else dry run."""
+    path = os.environ.get("CLAIMS_DB", "data/claims.sqlite")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{path} not found: run sync.py, pipeline.py and radar.py first, or set CLAIMS_DB")
+    claims = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    claims.row_factory = sqlite3.Row
+    cfg = load_config(os.environ.get("CUSTOMER", "acme"))
+    sender = (os.environ.get("MAIL_SENDER") or os.environ.get("SENDER_EMAIL") or os.environ.get("SMTP_USER")
+              or "procurement@example.invalid")
+    cfg["mail"] = {**cfg["mail"], "sender": sender}
+    cfg["registered_senders"] = [s for s in cfg.get("registered_senders", []) if "@" in str(s)] or [sender]
+    transport = SmtpImapTransport() if os.environ.get("SMTP_HOST") else DryRunTransport()
+    return review.install(build_manager(claims, cs.connect(os.environ.get("CASE_DB", "data/cases.sqlite")),
+                                        transport, cfg))
 
 
-def _history(msgs: list[Message]) -> str:
-    if not msgs:
-        return "(no messages yet)"
-    return "\n\n".join(f"[{m.sent_at.date()}] {m.direction} to={m.to} from={m.sender or 'Acme'}\n"
-                       f"Subject: {m.subject}\n{m.body}" for m in msgs)
+def _log() -> SessionLog:
+    return SessionLog(os.environ.get("SESSION_LOG", "logs/sessions.jsonl"))
 
 
-def case_context(ctx: ToolContext, case: ChaseCase) -> dict:
-    cover = ctx.store.get(StockCover, case.material_id)
-    return {
-        "case_id": case.case_id,
-        "case": case.model_dump_json(),
-        "order_line": _json(ctx.store.get(OrderLine, f"{case.po_number}-{case.po_line}")),
-        "supplier": _json(ctx.store.get(Supplier, case.supplier_id)),
-        "stock_cover": _json(cover),
-        "history": _history(ctx.store.messages(case.case_id)),
-        "today": ctx.today.isoformat(),
-        "reply_by": config.reply_by(ctx.today, cover.days_of_cover if cover else None).isoformat(),
-        "attempt": case.attempts + 1,
-    }
+# ---------------------------------------------------------------- inbound mail
 
-
-def _update(ctx: ToolContext, case_id: str, state: CaseState, fields: Optional[dict] = None,
-            evidence: Optional[list[dict]] = None) -> ChaseCase:
-    res = impl.update_case(ctx, case_id, state.value, fields, evidence)
-    if not res["ok"]:
-        raise RuntimeError(res["error"])
-    return ChaseCase.model_validate(res["data"])
-
-
-def _next_action_at(ctx: ToolContext, case: ChaseCase) -> str:
-    cover = ctx.store.get(StockCover, case.material_id)
-    day = config.reply_by(ctx.today, cover.days_of_cover if cover else None)
-    return datetime.combine(day, time(9, 0), tzinfo=timezone.utc).isoformat()
-
-
-def _due(ctx: ToolContext, case: ChaseCase) -> bool:
-    return case.next_action_at is None or case.next_action_at.date() <= ctx.today
-
-
-def _escalate(ctx: ToolContext, case: ChaseCase, why: str) -> dict:
-    brief = factory.run_spec(ESCALATOR, ctx, {**case_context(ctx, case), "why": why}, "Write the escalation brief.")
-    res = impl.escalate(ctx, case.case_id, brief.subject, brief.body)
-    if not res["ok"]:
-        raise RuntimeError(res["error"])
-    return {"case_id": case.case_id, "action": "escalated", "why": why, "to": res["data"]["owner_email"]}
-
-
-def chase(ctx: ToolContext, case: ChaseCase) -> dict:
-    """One chase step for a case in open or follow_up: escalate at the limit, else draft, review, send."""
-    if case.attempts >= config.MAX_ATTEMPTS:
-        return _escalate(ctx, case, f"{case.attempts} attempts without a usable answer")
-
-    context = case_context(ctx, case)
-    case = _update(ctx, case.case_id, CaseState.review)
-    rejections: list[list[str]] = []
+def _match(tm, mail: InboundMail) -> tuple[dict, str] | None:
+    """(case, supplier_id) when the subject token AND the sender address both belong to the case (doc 03 s5)."""
     try:
-        while True:
-            draft: EmailDraft = factory.run_spec(CHASER, ctx, context, "Draft the email for this case.")
-            decision = review.review_draft(ctx, case, draft)
-            if decision.approved:
-                break
-            rejections.append(decision.reasons)
-            if len(rejections) > config.REVIEW_MAX_REJECTIONS:
-                reasons = "; ".join(rejections[-1])
-                return {**_escalate(ctx, case, f"drafts rejected by review: {reasons}"), "rejections": rejections}
-            context = {**context, "review_feedback": "\n".join(f"- {r}" for r in decision.reasons)}
-    except Exception:
-        _update(ctx, case.case_id, CaseState.open)  # never leave a case stuck in review
-        raise
-
-    if not config.AUTO_SEND:
-        ctx.store.log("draft_pending", case.case_id, to=draft.to, subject=draft.subject, body=draft.body,
-                      language=draft.language)
-        return {"case_id": case.case_id, "action": "draft_pending", "to": draft.to, "subject": draft.subject,
-                "body": draft.body, "rejections": rejections}
-    return {**send_draft(ctx, case, draft.to, draft.subject, draft.body, draft.language), "rejections": rejections}
+        case = cs.get_case(tm.case_db, parse_case_token(mail.subject) or "")
+    except cs.NotFound:
+        return None
+    sender = parseaddr(mail.sender)[1].lower()
+    for sid in [case["supplier_id"], *(c["supplier_id"] for c in cs.list_candidates(tm.case_db, case["case_id"]))]:
+        if ((data.supplier_row(tm.claims_db, sid) or {}).get("email") or "").lower() == sender:
+            return case, sid
+    return None
 
 
-def send_draft(ctx: ToolContext, case: ChaseCase, to: str, subject: str, body: str,
-               language: Optional[str] = None) -> dict:
-    """Send a reviewed draft (by the agent, or by a human approving it in the UI) and advance the case."""
-    ctx.approved_drafts.add(impl.draft_hash(to, subject, body))
-    sent = impl.send_email(ctx, case.case_id, to, subject, body, language)
-    if not sent["ok"]:
-        _update(ctx, case.case_id, CaseState.open)
-        raise RuntimeError(sent["error"])
-    _update(ctx, case.case_id, CaseState.contacted,
-            {"attempts": case.attempts + 1, "next_action_at": _next_action_at(ctx, case)})
-    return {"case_id": case.case_id, "action": "sent", "attempt": case.attempts + 1, "to": to, "subject": subject}
-
-
-def handle_reply(ctx: ToolContext, msg: dict) -> dict:
-    case = ctx.store.get_case(msg["case_id"])
-    if case is None or case.state in (CaseState.resolved, CaseState.escalated, CaseState.review):
-        return {"case_id": msg["case_id"], "action": "reply_ignored", "state": case.state.value if case else None}
-    context = case_context(ctx, case)
-    reply = f"From: {msg.get('sender')}\nSubject: {msg.get('subject')}\n\n{msg.get('body')}"
-    if msg.get("attachments"):
-        reply += f"\n\nAttachments: {', '.join(str(a) for a in msg['attachments'])}"
-    verdict: ReplyVerdict = factory.run_spec(REPLY_READER, ctx, context, reply)
-    decision = review.review_reply(ctx, case, verdict)
-    outcome = verdict.outcome if decision.approved else ("shortage" if verdict.outcome == "shortage" else "follow_up")
-
-    stored = Message.model_validate({k: v for k, v in msg.items() if k != "attachments"})
-    ctx.store.update_message(stored.model_copy(update={"parsed": verdict.parsed}))
-    source = f"email:{msg['message_id']}"
-    evidence = [{"source_doc": source, "field": f"reply_{k}", "value": str(v)}
-                for k, v in verdict.parsed.model_dump().items() if v is not None]
-
-    # contacted goes through parsed; follow_up has no parsed state, so it moves directly.
-    if case.state == CaseState.contacted:
-        case = _update(ctx, case.case_id, CaseState.parsed, None, evidence)
-        evidence = None
-    if outcome == "resolved":
-        _update(ctx, case.case_id, CaseState.resolved, None, evidence)
-    elif outcome == "shortage":
-        if evidence:
-            case = _update(ctx, case.case_id, case.state, None, evidence)
-        return {**_escalate(ctx, case, f"supplier reply means a shortage: {verdict.rationale}"), "reply": source}
-    else:
-        # An open case (supplier wrote before we chased) stays open; it has no edge to follow_up.
-        target = CaseState.follow_up if case.state in (CaseState.parsed, CaseState.follow_up) else case.state
-        _update(ctx, case.case_id, target, {"next_action_at": _next_action_at(ctx, case)}, evidence)
-    return {"case_id": case.case_id, "action": f"reply_{outcome}", "reply": source,
-            "review": decision.reasons, "rationale": verdict.rationale}
-
-
-def _promote_overdue(ctx: ToolContext) -> None:
-    for case in ctx.store.cases([CaseState.contacted]):
-        if case.next_action_at and case.next_action_at.date() <= ctx.today:
-            _update(ctx, case.case_id, CaseState.follow_up)
-
-
-def _safely(ctx: ToolContext, case_id: Optional[str], fn, *args) -> dict:
+def classify(tm, case: dict, mail: InboundMail, log: SessionLog) -> dict:
+    """LLM reading, then the toolkit's code checks (verbatim quotes, confirms verified against the terms)."""
+    terms = case["original_terms"] or {}
     try:
-        return fn(ctx, *args)
+        raw = factory.run(REPLY_READER, f"Subject: {mail.subject}\n\n{mail.body}", case_id=case["case_id"], log=log,
+                          context={"order": f"{case['order_number']}/{case['line_number']} part {case['part_id']}",
+                                   "ordered": terms}).model_dump()
     except Exception as e:
-        ctx.store.log("runner_error", case_id, error=f"{type(e).__name__}: {e}")
-        return {"case_id": case_id, "action": "error", "error": f"{type(e).__name__}: {e}"}
+        raw = {"category": "unclear", "confidence": 0.0, "needs_human": True,
+               "info": [f"classifier_error: {type(e).__name__}"]}
+    return cs.finalize_classification(raw, mail.body, terms, tm.config)
 
 
-def run_cycle(ctx_factory: Callable[[], ToolContext] = make_context, limit: Optional[int] = None) -> dict:
-    ctx = ctx_factory()
-    actions = []
+def _escalate(tm, case_id: str, note: str, reason: str = "escalation") -> None:
+    cs.transition(tm.case_db, case_id, "awaiting_human", actor="system", human_reason=reason, note=note,
+                  pending_action={"escalation": note}, now=tm.clock(), tool="runner")
 
-    inbox = impl.read_inbox(ctx)
-    if not inbox["ok"]:
-        actions.append({"case_id": None, "action": "error", "error": inbox["error"]})
-    for msg in inbox.get("data") or []:
-        if msg.get("case_id"):
-            ctx.case_id = msg["case_id"]
-            actions.append(_safely(ctx, msg["case_id"], handle_reply, msg))
 
-    detected = detect_cases(ctx.store, ctx.today)
-    _promote_overdue(ctx)
-
-    due = [c for c in ctx.store.cases(CHASEABLE) if _due(ctx, c)]  # already priority desc
-    seen_lines: set[str] = set()
-    chased = 0
-    for case in due:
-        if limit is not None and chased >= limit:
-            break
-        # One email per order line per cycle, even when it has several reasons open.
-        line_key = f"{case.po_number}-{case.po_line}"
-        if line_key in seen_lines:
+def read_inbox(tm, log: SessionLog | None = None) -> dict:
+    """Store each new supplier reply on its case, classified, then switch bundle or hand it to a person."""
+    log = log or SessionLog(None)
+    out: dict = {"stored": [], "duplicate": 0, "unmatched": []}
+    for mail in tm.outbox.fetch_new(tm.clock() - timedelta(days=INBOX_LOOKBACK_DAYS)):
+        hit = _match(tm, mail)
+        if hit is None:
+            out["unmatched"].append({"message_id": mail.message_id, "sender": mail.sender, "subject": mail.subject})
             continue
-        seen_lines.add(line_key)
-        ctx.case_id = case.case_id
-        actions.append(_safely(ctx, case.case_id, chase, case))
-        chased += 1
+        case, sid = hit
+        if tm.case_db.execute("SELECT 1 FROM message WHERE case_id=? AND channel_msg_id=?",
+                              (case["case_id"], mail.message_id)).fetchone():
+            out["duplicate"] += 1
+            continue
+        cl = classify(tm, case, mail, log)
+        res = cs.case_append_inbound(tm.case_db, case_id=case["case_id"], supplier_id=sid,
+                                     channel_msg_id=mail.message_id, subject=mail.subject, body=mail.body,
+                                     classification=cl, now=tm.clock())
+        case = cs.get_case(tm.case_db, case["case_id"])
+        if case["state"] == "reply_received":
+            if cl["needs_human"]:          # unclear, low confidence, or a price/quantity difference in a "confirms"
+                _escalate(tm, case["case_id"], f"reply needs a person: {cl['category']} {cl.get('info')}",
+                          "approval" if cl["extracted"]["price_changed"] or cl["extracted"]["quantity_changed"]
+                          else "question")
+            else:
+                nxt = tm.switch(case, cl)
+                if nxt == ESCALATE:
+                    _escalate(tm, case["case_id"], "bundle switch limit reached")
+                elif nxt:
+                    cs.update_case_fields(tm.case_db, case["case_id"], bundle=nxt, now=tm.clock())
+        out["stored"].append({"case_id": case["case_id"], "message_id": res["message_id"],
+                              "category": cl["category"], "state": cs.get_case(tm.case_db, case["case_id"])["state"]})
+    return out
 
-    counts: dict[str, int] = {}
-    for a in actions:
-        counts[a["action"]] = counts.get(a["action"], 0) + 1
-    summary = {"today": ctx.today.isoformat(), "detected": len(detected), "replies": len(inbox.get("data") or []),
-               "counts": counts, "actions": actions}
-    ctx.store.log("cycle", None, **{k: v for k, v in summary.items() if k != "actions"})
+
+# ---------------------------------------------------------------- one case
+
+def _outbound(tm, case_id: str) -> list[dict]:
+    return [dict(r) for r in tm.case_db.execute(
+        "SELECT * FROM message WHERE case_id=? AND direction='out' AND status='sent' ORDER BY at, rowid", (case_id,))]
+
+
+def _context(tm, case: dict, wake: str) -> dict:
+    ctx = {"today": tm.clock().date().isoformat(), "wake_reason": wake, "case_id": case["case_id"],
+           "trigger": case["trigger_type"], "bundle": case["bundle"], "supplier_id": case["supplier_id"],
+           "order_number": case["order_number"], "line_number": case["line_number"], "part_id": case["part_id"],
+           "need_date": case["need_date"], "original_terms": case["original_terms"],
+           "checks_at_open": (case["trigger_snapshot"] or {}).get("checks"),
+           "emails_sent": len(_outbound(tm, case["case_id"]))}
+    inbound = [m for m in cs.get_messages(tm.case_db, case["case_id"], 20) if m["direction"] == "in"]
+    if inbound:
+        m = inbound[-1]
+        ctx["last_reply"] = {"message_id": m["message_id"], "subject": m["subject"], "body": m["body_text"],
+                             "classification": m["classification"]}
+    return ctx
+
+
+def _ensure_followup(tm, case: dict) -> None:
+    """A case waiting on the supplier always has a follow-up pending (the agent normally schedules it)."""
+    if case["state"] != "awaiting_reply" or cs.list_followups(tm.case_db, case["case_id"], ("pending",)):
+        return
+    sent = _outbound(tm, case["case_id"])
+    hours = (tm.config.get("followup") or {}).get("after_hours") or [24]
+    try:
+        cs.schedule(tm.case_db, case["case_id"], int(hours[min(case["followup_attempts"], len(hours) - 1)]),
+                    "no_reply", sent[-1]["message_id"], tm.config, tm.clock(), actor="system")
+    except cs.CaseError as e:
+        _escalate(tm, case["case_id"], f"no follow-up possible: {e.message}")
+
+
+def _run(tm, case: dict, wake: str, log: SessionLog) -> dict:
+    cid = case["case_id"]
+    spec = spec_for(case["bundle"])
+    before = (case["state"], len(_outbound(tm, cid)))
+    cs.update_case_fields(tm.case_db, cid, wake_reason=wake, now=tm.clock())
+    out: dict = {"case_id": cid, "bundle": case["bundle"], "agent": spec.name, "wake": wake, "state_before": before[0]}
+    try:
+        res: CaseOutcome = factory.run(spec, f"Work on case {cid} ({wake}).", log=log,
+                                       session=Session(tm, case["bundle"], cid, spec.name, log),
+                                       context=_context(tm, case, wake))
+        out["output"] = res.model_dump()
+    except Exception as e:
+        out["error"] = f"{type(e).__name__}: {e}"[:300]
+    case = cs.get_case(tm.case_db, cid)
+    progressed = (case["state"], len(_outbound(tm, cid))) != before
+    # a failed run (model down, turn cap) leaves the case as it was; the next cycle retries it
+    if "output" in out and not progressed and case["state"] not in ("closed", "awaiting_human") and wake != "manual":
+        _escalate(tm, cid, f"agent {spec.name} made no progress: {out['output']['summary']}")
+        out["safety_net"] = "escalated"
+    _ensure_followup(tm, cs.get_case(tm.case_db, cid))
+    case = cs.get_case(tm.case_db, cid)
+    return {**out, "state": case["state"], "human_reason": case["human_reason"], "outcome": case["outcome"]}
+
+
+def run_case(case_id: str, tm=None) -> dict:
+    """Run the case's agent now, ignoring its schedule. Closed or paused (awaiting_human) cases are skipped."""
+    tm = review.install(tm or make_manager())
+    try:
+        case = cs.get_case(tm.case_db, case_id)
+    except cs.NotFound:
+        return {"case_id": case_id, "error": "no such case"}
+    if case["state"] in ("closed", "awaiting_human"):
+        return {"case_id": case_id, "skipped": True, "state": case["state"], "human_reason": case["human_reason"]}
+    wake = {"opened": "opened", "reply_received": "reply_received"}.get(case["state"], "manual")
+    return _run(tm, case, wake, _log())
+
+
+# ---------------------------------------------------------------- the cycle
+
+def chase_priority(tm, case: dict) -> tuple:
+    """Line Stoppers first, then the Part's Run-out Day, earliest first (CONTEXT.md)."""
+    ro = (data.run_out_row(tm.claims_db, case["part_id"]) or {}).get("run_out_day") if case["part_id"] else None
+    return (case["trigger_type"] != "line_stopper", ro or "9999-12-31", case["case_id"])
+
+
+def run_cycle(tm=None, limit: int | None = None) -> dict:
+    """One pass: inbound mail, detection, due follow-ups, then agent runs (at most `limit`) in Chase Priority."""
+    tm = review.install(tm or make_manager())
+    log = _log()
+    inbox = read_inbox(tm, log)
+    opened = detect_mod.detect(tm)
+    woken: list[str] = []
+    ticks = cs.followup_tick(tm.case_db, worker="runner", config=tm.config, now=tm.clock(),
+                             wake=lambda case_id, **_: woken.append(case_id))
+    due = [cs.case_dict(r) for r in tm.case_db.execute(
+        f'SELECT * FROM "case" WHERE state IN ({",".join("?" * len(RUNNABLE))})', RUNNABLE)]
+    due += [cs.get_case(tm.case_db, c) for c in woken if cs.get_case(tm.case_db, c)["state"] == "awaiting_reply"]
+    due.sort(key=lambda c: chase_priority(tm, c))
+    runs = []
+    for case in due[:limit] if limit is not None else due:
+        wake = "followup_due" if case["state"] == "awaiting_reply" else case["state"]
+        runs.append(_run(tm, case, wake, log))
+    summary = {"today": tm.clock().date().isoformat(), "inbox": inbox, "opened": [c["case_id"] for c in opened],
+               "followups": ticks, "runs": runs, "skipped_by_limit": max(len(due) - len(runs), 0),
+               "states": dict(Counter(r["state"] for r in tm.case_db.execute('SELECT state FROM "case"')))}
+    log.write("cycle", agent_id="runner", case_id=None, bundle=None, tool=None, status="ok",
+              result_summary=json.dumps({k: summary[k] for k in ("opened", "skipped_by_limit", "states")})[:300])
     return summary
 
 
-def run_case(ctx_factory: Callable[[], ToolContext], case_id: str) -> dict:
-    ctx = ctx_factory()
-    ctx.case_id = case_id
-    case = ctx.store.get_case(case_id)
-    if case is None:
-        return {"case_id": case_id, "action": "error", "error": "no such case"}
-    if case.state == CaseState.contacted:
-        case = _update(ctx, case_id, CaseState.follow_up)
-    if case.state not in CHASEABLE:
-        return {"case_id": case_id, "action": "skipped", "state": case.state.value}
-    return _safely(ctx, case_id, chase, case)
-
-
-def main() -> None:
+def main(argv=None) -> None:
     from dotenv import load_dotenv
     load_dotenv()
-    p = argparse.ArgumentParser(description="Run the supplier-chasing loop once.")
-    p.add_argument("--limit", type=int, default=None, help="chase at most N cases")
-    p.add_argument("--case", default=None, help="chase one case now, ignoring its schedule")
-    args = p.parse_args()
-    out = run_case(make_context, args.case) if args.case else run_cycle(make_context, args.limit)
-    print(json.dumps(out, indent=2, default=str))
+    p = argparse.ArgumentParser(description="Run the Supplier Chaser once.")
+    p.add_argument("--limit", type=int, default=None, help="run at most N cases")
+    p.add_argument("--case", default=None, help="run one case now, ignoring its schedule")
+    a = p.parse_args(argv)
+    print(json.dumps(run_case(a.case) if a.case else run_cycle(limit=a.limit), indent=2, default=str))
 
 
 if __name__ == "__main__":

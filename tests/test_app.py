@@ -1,72 +1,132 @@
-"""Read endpoints against a temp store seeded from the real Acme data (hand-made records if loaders are missing)."""
+"""API over a made-up claims.sqlite (tests/toolkit/fixtures.py) and cases.sqlite (toolkit.casestore). Synthetic data only."""
 import importlib
 import os
-import tempfile
-from datetime import date, datetime, timezone
+import sqlite3
+import sys
+import types
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from data_factory.models import ChaseCase, OrderLine, StockCover, Supplier
+from tests.toolkit.fixtures import NOW, build_fixture_db
+from toolkit import casestore as cs
 
-DATA = Path(__file__).resolve().parent.parent / "data" / "acme"
+TERMS = {"quantity": 1000, "unit_price": 10.0, "currency": "EUR", "requested_date": "2026-03-06"}
 
 
-@pytest.fixture(scope="module")
-def client():
-    os.environ["SUPERPOWER_DB"] = str(Path(tempfile.mkdtemp()) / "t.db")
+def build(tmp: Path) -> dict:
+    claims = tmp / "claims.sqlite"
+    mem = build_fixture_db()
+    mem.execute("create table needs_a_look (src_file, src_row, object, reason)")
+    mem.execute("insert into needs_a_look values ('erp/stock.csv', 7, 'stock', 'quantity \"n/a\" is not a number')")
+    mem.execute("update conflicts set claims=? where 1", ('["5.50 (erp/orders.csv row 3)", "5.00 (terms.csv row 1)"]',))
+    mem.commit()
+    disk = sqlite3.connect(claims)
+    mem.backup(disk)
+    disk.close()
+
+    root = tmp / "portal"
+    (root / "suppliers" / "S-1").mkdir(parents=True)
+    (root / "suppliers" / "S-1" / "profile.csv").write_text("supplier_id,name,city,lat,lon\nS-1,Alpha GmbH,Testheim,48.1,11.5\n")
+    (root / "sites.csv").write_text("site_id,name,type,city,lat,lon\nPL-1,Test Plant,plant,Testburg,53.5,10.0\n")
+    (root / "erp").mkdir()
+    (root / "erp" / "orders.csv").write_text("order_number,part_id\nPO-100,P-1001\n")
+
+    con = cs.connect(str(tmp / "cases.sqlite"))
+    stopper = cs.case_open(con, trigger_type="line_stopper", supplier_id="S-1", bundle="confirmation_chase",
+                           order_number="PO-100", line_number="1", part_id="P-1001", original_terms=TERMS,
+                           need_date="2026-03-09", now=NOW)
+    mid = cs.add_message(con, case_id=stopper["case_id"], direction="out", supplier_id="S-1", status="draft",
+                         subject="PO-100 confirmation", body="Please confirm PO-100.", thread_id="T-1", now=NOW, commit=True)
+    cs.transition(con, stopper["case_id"], "awaiting_human", actor="agent:a1", human_reason="approval",
+                  pending_action={"draft_message_id": mid}, note="draft late_confirmation", now=NOW)
+    q = cs.add_question(con, stopper["case_id"], "Is the 450 partial delivery acceptable?", now=NOW)
+    other = cs.case_open(con, trigger_type="late_confirmation", supplier_id="S-2", bundle="confirmation_chase",
+                         order_number="PO-103", line_number="1", part_id="P-1005", original_terms=TERMS, now=NOW)
+    con.close()
+    return {"claims": claims, "root": root, "stopper": stopper["case_id"], "other": other["case_id"], "qid": q["qid"]}
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    b = build(tmp_path)
+    monkeypatch.setenv("CLAIMS_DB", str(b["claims"]))
+    monkeypatch.setenv("CASE_DB", str(tmp_path / "cases.sqlite"))
+    monkeypatch.setenv("DATA_ROOT", str(b["root"]))
+    monkeypatch.setenv("SESSION_LOG", str(tmp_path / "sessions.jsonl"))
+    monkeypatch.setenv("SUPERPOWER_TODAY", "2026-03-02")
     import app.main as m
-    m = importlib.reload(m)  # pick up the temp DB
-    try:
-        from data_factory.loaders import run_loaders
-        run_loaders(DATA, m.store, use_llm=False)
-    except ImportError:
-        m.store.upsert([
-            Supplier(supplier_id="SUP-0010", name="Hwaseong Electronics", country="KR", language="ko",
-                     contact_name="Seo-yeon Kim", contact_email="sy@example.com"),
-            OrderLine(po_number="4500318945", po_line=10, supplier_id="SUP-0010", material_id="CMP-ECP-001",
-                      quantity=1000, status="open", source_doc="erp/po.csv"),
-            StockCover(material_id="CMP-ECP-001", book_qty=100, usable_qty=100, daily_need=10,
-                       days_of_cover=3.2, source_doc="erp/stock_snapshot.csv"),
-        ])
-    ol = m.store.all(OrderLine)[0]
-    now = datetime.now(timezone.utc)
-    m.store.save_case(ChaseCase(case_id=f"{ol.key}-date_slip", po_number=ol.po_number, po_line=ol.po_line,
-                                supplier_id=ol.supplier_id, material_id=ol.material_id, reason="date_slip",
-                                priority=9.0, created_at=now, updated_at=now))
-    m.store.log("draft_pending", f"{ol.key}-date_slip", to="x@example.com", subject="s", body="b")
-    return TestClient(m.app), f"{ol.key}-date_slip", ol
+    m = importlib.reload(m)
+    m.coordinates.cache_clear()
+    return TestClient(m.app), b, m
 
 
-def test_cases_list_and_filter(client):
-    c, cid, ol = client
+def test_cases_by_chase_priority(env):
+    c, b, _ = env
     rows = c.get("/api/cases").json()
-    assert rows[0]["case_id"] == cid and rows[0]["supplier_name"] and rows[0]["pending_draft"]
-    assert c.get("/api/cases?state=resolved").json() == []
+    first = rows[0]
+    assert first["case_id"] == b["stopper"] and first["pending_draft"] and first["line_stopper"]
+    assert first["run_out_day"] == "2026-03-09" and first["supplier_name"] == "Alpha GmbH" and first["part_name"] == "Impeller"
+    assert first["open_questions"] == 1
+    assert c.get("/api/cases?state=closed").json() == []
 
 
-def test_case_detail(client):
-    c, cid, ol = client
-    d = c.get(f"/api/cases/{cid}").json()
-    assert d["order_line"]["po_number"] == ol.po_number
-    assert d["supplier"]["supplier_id"] == ol.supplier_id
-    assert d["pending_draft"]["subject"] == "s"
-    assert c.get("/api/cases/nope").status_code == 404
+def test_case_detail_keeps_sources(env):
+    c, b, _ = env
+    d = c.get(f"/api/cases/{b['stopper']}").json()
+    assert d["order"]["src"] == {"file": "erp_orders.csv", "row": 2}
+    assert d["draft"]["subject"] == "PO-100 confirmation"
+    assert d["line_stopper"]["expected_arrival"] == "2026-03-13"
+    assert [t["tool"] for t in d["trace"]] == ["case_open", "case_update"]
+    assert d["questions"][0]["status"] == "open"
+    assert c.get("/api/cases/C-0").status_code == 404
 
 
-def test_plant(client):
-    c, _, _ = client
+def test_parts_data_plant_doc(env):
+    c, b, _ = env
+    parts = c.get("/api/parts").json()["parts"]
+    assert parts[0]["part_id"] == "P-1005" and parts[-1]["run_out_day"] is None
+    assert [s["order_number"] for s in next(p for p in parts if p["part_id"] == "P-1001")["line_stoppers"]] == ["PO-100"]
+    data = c.get("/api/data").json()
+    assert data["conflicts"][0]["claims"][0] == {"value": "5.50", "file": "erp/orders.csv", "row": "3"}
+    assert data["needs_a_look"][0]["src"] == {"file": "erp/stock.csv", "row": 7}
     p = c.get("/api/plant").json()
-    assert p["plant"]["lat"] == pytest.approx(53.5511)
-    assert any(s["lat"] is not None for s in p["suppliers"])
-    assert all(0 <= s["progress"] <= 1 for s in p["shipments"] if s["progress"] is not None)
-    assert sum(s["open_cases"] for s in p["suppliers"]) >= 1
+    assert p["plant"]["name"] == "Test Plant"
+    s1 = next(s for s in p["suppliers"] if s["supplier_id"] == "S-1")
+    assert s1["lat"] == 48.1 and s1["risk"] == "high"
+    assert next(s for s in p["suppliers"] if s["supplier_id"] == "S-2")["lat"] is None
+    assert p["shipments"][0]["supplier_id"] == "S-1"
+    assert c.get("/api/doc?path=erp/orders.csv [Sheet1]").text.startswith("order_number")
+    assert c.get("/api/doc?path=../claims.sqlite").status_code == 404
 
 
-def test_events_doc_and_static(client):
-    c, cid, _ = client
-    assert c.get("/api/events?limit=5").json()[0]["kind"] == "draft_pending"
-    assert c.get("/api/doc?path=acme/master/ports.csv").text.startswith("locode")
-    assert c.get("/api/doc?path=../../etc/passwd").status_code == 404
-    assert "SuperPower" in c.get("/").text
+def test_missing_claims_says_what_to_run(env, tmp_path, monkeypatch):
+    c, b, m = env
+    monkeypatch.setattr(m, "CLAIMS_DB", tmp_path / "nope.sqlite")
+    assert "pipeline.py" in c.get("/api/parts").json()["hint"]
+    assert "sync.py" in c.get("/api/meta").json()["hints"][0]
+    assert c.get("/api/cases").json()[0]["run_out_day"] is None
+
+
+def test_human_answer_close_and_approve(env, monkeypatch):
+    c, b, _ = env
+    r = c.post(f"/api/cases/{b['stopper']}/questions/{b['qid']}", json={"answer": "yes", "by": "j.doe"})
+    assert r.json()["status"] == "answered"
+    r = c.post(f"/api/cases/{b['other']}/close", json={"note": "handled by phone", "by": "j.doe"})
+    assert r.status_code == 200 and r.json()["outcome"] == "resolved_by_human"
+    assert c.post(f"/api/cases/{b['other']}/close", json={}).status_code == 409
+
+    from toolkit.manager import build_manager
+    from toolkit.transport import DryRunTransport
+    tr = DryRunTransport()
+    fake = types.ModuleType("agent_factory.runner")
+    fake.make_manager = lambda: build_manager(build_fixture_db(), cs.connect(os.environ["CASE_DB"]), tr,
+                                              {"mail": {"sender": "buyer@test.example"}}, clock=lambda: NOW)
+    monkeypatch.setitem(sys.modules, "agent_factory.runner", fake)
+    r = c.post(f"/api/cases/{b['stopper']}/approve", json={"by": "j.doe"})
+    assert r.status_code == 200, r.text
+    assert len(tr.sent) == 1 and tr.sent[0].to == "sales@alpha.example"
+    d = c.get(f"/api/cases/{b['stopper']}").json()
+    assert d["case"]["state"] == "awaiting_reply" and d["draft"] is None
+    assert d["trace"][-1]["actor"] == "human:j.doe"

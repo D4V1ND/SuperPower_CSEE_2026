@@ -111,7 +111,7 @@ def demo():
             "built_in:P-IMP": own, "built_in:P-LBL": own, "built_in:P-LBL2": own}), encoding="utf-8")
 
         con = sqlite3.connect(pipeline.build(src, out))
-        lines = con.execute("select order_number, supplier_id, quantity, unit_price, promised_date, status from order_line "
+        lines = con.execute("select order_number, supplier_id, quantity, unit_price, promised_date, status from claim_order_line "
                             "where order_number in ('4711', '4712') order by 1").fetchall()
         assert lines == [("4711", "L-007", 1200.0, 3.5, "2027-01-20", "open"),  # "1.200" = 1,200; "3,50" = 3.5; German date
                          ("4712", "L-007", -500.0, 3.5, "2027-01-05", "cancelled")], lines  # answered question applied
@@ -119,10 +119,10 @@ def demo():
         reasons = " | ".join(w for _, _, w in look)
         assert "does not fit date format" in reasons and reasons.count("looks like a note") == 3, look  # orders, stock, part
         assert any(f == "kaputt.xlsx" and "cannot be read" in w for f, _, w in look), look  # one bad file, the rest read
-        assert con.execute("select count(*) from part where part_id like 'Stand%'").fetchone() == (0,)
-        stock = dict(con.execute("select part_id, quantity from stock where src_file = 'lager.xlsx [Bestand]'"))
+        assert con.execute("select count(*) from claim_part where part_id like 'Stand%'").fetchone() == (0,)
+        stock = dict(con.execute("select part_id, quantity from claim_stock where src_file = 'lager.xlsx [Bestand]'"))
         assert stock["P-ROT"] == 2000.0 and stock["P-IMP"] == 500.0, stock
-        assert con.execute("select count(*) from stock where src_file = 'bestand_alt.csv'").fetchone() == (2,)
+        assert con.execute("select count(*) from claim_stock where src_file = 'bestand_alt.csv'").fetchone() == (2,)
         con.close()
 
         f = pipeline.Field(**field("quantity", "x", thousands="."))
@@ -180,11 +180,11 @@ def radar_cases():
         out = Path(tmp)
         con = sqlite3.connect(out / "claims.sqlite")
         for o, fs in pipeline.OBJECTS.items():
-            con.execute(f"create table {o} ({', '.join([*fs, 'src_file', 'src_row', 'src_time'])})")
+            con.execute(f"create table claim_{o} ({', '.join([*fs, 'src_file', 'src_row', 'src_time'])})")
         con.execute("create table needs_a_look (src_file, src_row, object, reason)")
         for o, c, f, t in rows:
             cols = list(pipeline.OBJECTS[o])
-            con.execute(f"insert into {o} values ({','.join('?' * (len(cols) + 3))})", [c.get(k) for k in cols] + [f, 2, t])
+            con.execute(f"insert into claim_{o} values ({','.join('?' * (len(cols) + 3))})", [c.get(k) for k in cols] + [f, 2, t])
         con.execute("insert into needs_a_look values ('lager.xlsx [Tabelle2]', null, null, 'empty: nothing to read')")
         con.commit()
         (out / "decisions.json").write_text(json.dumps({f"built_in:{p}": {"answer": "bought on its own", "by": "person",
@@ -223,12 +223,16 @@ def unproven():
             out = Path(tmp)
             write(out / "portal" / "t.csv", "a,b,c\nX,5,1\n")
             con = sqlite3.connect(pipeline.build(out / "portal", out))
-            assert con.execute("select count(*) from stock").fetchone() == (0,)
+            assert con.execute("select count(*) from claim_stock").fetchone() == (0,)
             assert con.execute("select reason from needs_a_look").fetchall() == [("no Recipe yet: not read",)]
             assert not list((out / "recipes").glob("*.json"))
             con.close()
     finally:
         pipeline.ai = no_ai
+
+
+def test_pipeline():
+    demo()
 
 
 if __name__ == "__main__":

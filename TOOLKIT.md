@@ -31,7 +31,7 @@ a toolset from the ToolManager, never the full tool list.
 The data factory exists: `sync.py` -> `pipeline.py` -> `radar.py`. See `docs/architecture.md` and `CONTEXT.md`.
 The toolkit does **not** rebuild it. It only reads its output.
 
-- Raw files are turned into **Claims** (with source file and row) in `data/claims.sqlite`.
+- Raw files are turned into **Claims** (with source file and row) in `data/claims.sqlite`, in `claim_<object>` tables. `radar.py` resolves them into one row per key under the plain names below.
 - Newest Claim wins; disagreements stay visible in the `conflicts` table.
 - Rows it will not trust go to `needs_a_look`. The toolkit never uses those.
 - `radar.py` adds `run_out`: one row per Part with the Run-out Day, next arrival and a note.

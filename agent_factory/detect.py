@@ -1,134 +1,105 @@
-"""Finds order lines that need chasing. Pure rules over the store; no model calls."""
+"""Finds what to chase, from the data, through the toolkit's state and judgment tools. No model calls.
+
+One case per Order Line: all triggers found on the line go into one case whose bundle combines their bundles,
+so the Supplier gets one thread per line. Idempotent: a line that already has a case for its trigger (open or
+closed) is never opened again, and an existing case is never touched.
+"""
 from __future__ import annotations
 
-import re
-from collections import Counter
-from datetime import date, datetime, timedelta, timezone
-from typing import Optional
+from toolkit import casestore as cs
+from toolkit import data
+from toolkit.core import ToolContext
 
-from agent_factory import config
-from data_factory.models import (
-    CaseReason,
-    ChaseCase,
-    Confirmation,
-    Evidence,
-    OrderLine,
-    Person,
-    Shipment,
-    StockCover,
-)
-from data_factory.store import Store
-
-OPEN_STATUSES = {"open", "awaiting_approval"}
+TRIGGER_ORDER = ("line_stopper", "price_diff", "qty_diff", "late_confirmation", "shipment_delay", "data_mismatch")
+LATE_DEADLINE = {"AT_RISK", "LINE_STOPPER"}
+PRICE_OFF = {"ABOVE_TOLERANCE", "CURRENCY_MISMATCH"}
+QTY_OFF = {"SHORT_CONFIRMED", "OVER_CONFIRMED", "BELOW_MOQ"}
 
 
-def _owner_email(buyer: Optional[str], people: list[Person]) -> Optional[str]:
-    """Buyer is a full name ("Mei Lin") or an ERP login ("MLIN": first initial + surname)."""
-    if not buyer:
-        return None
-    key = re.sub(r"[^a-z]", "", buyer.lower())
-    for p in people:
-        parts = re.sub(r"[^a-z ]", "", p.name.lower()).split()
-        if p.email and parts and key in {"".join(parts), parts[0][0] + parts[-1], p.email.lower()}:
-            return p.email
-    return None
+def _ctx(tm) -> ToolContext:
+    return ToolContext(case_id="", claims_db=tm.claims_db, case_db=tm.case_db, config=tm.config, now=tm.clock)
 
 
-def _priority(cover: Optional[StockCover], due: Optional[date], today: date) -> float:
-    # Time first: low days of cover dominates, then how soon the line is due.
-    days = cover.days_of_cover if cover else None
-    cover_score = 0.0 if days is None else 100.0 / (1.0 + max(days, 0.0))
-    due_score = 0.0 if due is None else 50.0 / (1.0 + max((due - today).days, 0))
-    return round(cover_score + due_score, 2)
+def _tool(tm, ctx, name: str, **args) -> dict:
+    """Run a toolkit tool as system code (no bundle: detection is not an agent). {} on a tool error."""
+    out = tm.registry.get(name).call(ctx, args)
+    return out["result"] if out.get("ok") else {}
 
 
-def _ev(source_doc: str, field: str, value, now: datetime) -> Evidence:
-    return Evidence(source_doc=source_doc, field=field, value=str(value), observed_at=now)
+def triggers(tm, ctx, cand: dict) -> tuple[list[str], dict]:
+    """Trigger types for one chase candidate (from list_open_order_lines), most urgent first, plus the checks."""
+    line = cand["line"]
+    order, line_no, part, sup = line["order_number"], line["line_numbers"][0], line["part_id"], line["supplier_id"]
+    risk = _tool(tm, ctx, "check_deadline_risk", order_number=order, line_number=line_no)
+    price = _tool(tm, ctx, "check_price", supplier_id=sup, part_id=part, order_number=order, line_number=line_no)
+    qty = _tool(tm, ctx, "check_quantity", order_number=order, line_number=line_no)
+    found = set()
+    if cand["line_stopper"]:
+        found.add("line_stopper")
+    if price.get("verdict") in PRICE_OFF:
+        found.add("price_diff")
+    if qty.get("verdict") in QTY_OFF:
+        found.add("qty_diff")
+    ordered = data.parse_date(line.get("order_date"))
+    order_age = (ctx.now().date() - ordered).days if ordered else 0
+    if not _confirmed(line) and order_age > int(tm.config["deadline"]["late_grace_days"]):
+        found.add("late_confirmation")
+    if _confirmed(line) and (risk.get("verdict") in LATE_DEADLINE or line.get("days_overdue")):
+        found.add("shipment_delay")
+    if line.get("has_conflict"):
+        found.add("data_mismatch")
+    checks = {"deadline": risk.get("verdict"), "price": price.get("verdict"), "quantity": qty.get("verdict")}
+    return [t for t in TRIGGER_ORDER if t in found], checks
 
 
-def _findings(line: OrderLine, confs: list[Confirmation], shipped: bool, transit_days: int, today: date,
-              now: datetime) -> dict[CaseReason, tuple[str, list[Evidence]]]:
-    src = line.source_doc
-    due = line.promised_date or line.requested_date
-    out: dict[CaseReason, tuple[str, list[Evidence]]] = {}
-
-    if not confs and (line.order_date is None or line.order_date < today - timedelta(days=config.CONFIRMATION_GRACE_DAYS)):
-        out[CaseReason.missing_confirmation] = (
-            f"No order confirmation on file; ordered {line.order_date or 'on an unknown date'}.",
-            [_ev(src, "order_date", line.order_date, now)])
-
-    slip_ev = []
-    if line.promised_date and line.requested_date and line.promised_date > line.requested_date:
-        slip_ev += [_ev(src, "requested_date", line.requested_date, now), _ev(src, "promised_date", line.promised_date, now)]
-    for c in confs:
-        if c.confirmed_date and ((line.requested_date and c.confirmed_date > line.requested_date)
-                                 or (line.promised_date and c.confirmed_date != line.promised_date)):
-            slip_ev.append(_ev(c.source_doc, "confirmed_date", c.confirmed_date, now))
-    if slip_ev:
-        if not any(e.field == "requested_date" for e in slip_ev):
-            slip_ev.insert(0, _ev(src, "requested_date", line.requested_date, now))
-        latest = max(e.value for e in slip_ev if e.field != "requested_date")
-        out[CaseReason.date_slip] = (f"Requested {line.requested_date}, supplier dates up to {latest}.", slip_ev)
-
-    if due and due < today and not line.actual_delivery_date:
-        out[CaseReason.past_due] = (f"Due {due}, not delivered ({(today - due).days} days late).",
-                                    [_ev(src, "promised_date" if line.promised_date else "requested_date", due, now)])
-
-    # The booking must exist by the time goods have to leave; sea freight needs it weeks earlier than road.
-    if due and not shipped and (due - timedelta(days=transit_days)) <= today + timedelta(days=config.DUE_WINDOW_DAYS):
-        out[CaseReason.no_shipment] = (f"Due {due}, no shipment booked (typical transit {transit_days} days).",
-                                       [_ev(src, "promised_date" if line.promised_date else "requested_date", due, now)])
-
-    mismatch = []
-    for c in confs:
-        if c.confirmed_qty is not None and abs(c.confirmed_qty - line.quantity) > 1e-6:
-            mismatch += [_ev(src, "quantity", line.quantity, now), _ev(c.source_doc, "confirmed_qty", c.confirmed_qty, now)]
-        if c.confirmed_price is not None and line.unit_price is not None and abs(c.confirmed_price - line.unit_price) > 1e-6:
-            mismatch += [_ev(src, "unit_price", line.unit_price, now), _ev(c.source_doc, "confirmed_price", c.confirmed_price, now)]
-    if mismatch:
-        diffs = ", ".join(f"{e.field} {e.value}" for e in mismatch)
-        out[CaseReason.doc_mismatch] = (f"Confirmation disagrees with the order: {diffs}.", mismatch)
-    return out
+def _confirmed(line: dict) -> bool:
+    return line["due_basis"] == "confirmed" or line.get("promised_date") is not None
 
 
-def detect_cases(store: Store, today: date) -> list[ChaseCase]:
-    """Creates or refreshes one case per (order line, reason). Existing cases keep their state and attempts."""
-    now = datetime.now(timezone.utc)
-    people = store.all(Person)
-    shipments = store.all(Shipment)
-    shipped_pos = {po for s in shipments for po in s.po_numbers}
-    modes: dict[str, Counter] = {}
-    for s in shipments:
-        if s.supplier_id:
-            modes.setdefault(s.supplier_id, Counter())[s.mode.lower()] += 1
-    confs: dict[str, list[Confirmation]] = {}
-    for c in store.all(Confirmation):
-        confs.setdefault(c.key, []).append(c)
+def _bundle(tm, found: list[str], line: dict) -> str:
+    names = [tm.bundle_for_trigger(t, has_promised_date=_confirmed(line)) for t in found]
+    return tm.get_bundle([n for n in names if n]).name
 
-    cases = []
-    for line in store.all(OrderLine):
-        if line.status not in OPEN_STATUSES:
+
+def _has_case(con, order: str, line_no: str, trigger: str) -> bool:
+    return con.execute('SELECT 1 FROM "case" WHERE order_number=? AND line_number=? AND trigger_type=?',
+                       (order, line_no, trigger)).fetchone() is not None
+
+
+def _has_open_case(con, order: str, line_no: str) -> bool:
+    return con.execute("""SELECT 1 FROM "case" WHERE order_number=? AND line_number=? AND state<>'closed'""",
+                       (order, line_no)).fetchone() is not None
+
+
+def detect(tm) -> list[dict]:
+    """Open a case for every Order Line that needs chasing and has none yet. Returns the cases opened now,
+    in Chase Priority order (list_open_order_lines already sorts by Run-out Day)."""
+    ctx = _ctx(tm)
+    # ponytail: list_open_order_lines caps at 50 lines; page by supplier_id when a Customer has more open lines
+    cands = _tool(tm, ctx, "list_open_order_lines", limit=50).get("items", [])
+    opened = []
+    for cand in cands:
+        line = cand["line"]
+        if not line.get("supplier_id") or not line.get("line_numbers"):
             continue
-        mode = modes[line.supplier_id].most_common(1)[0][0] if line.supplier_id in modes else None
-        transit = config.MODE_TRANSIT_DAYS.get(mode, 0)
-        cover = store.get(StockCover, line.material_id)
-        due = line.promised_date or line.requested_date
-        priority = _priority(cover, due, today)
-        cover_ev = [_ev(cover.source_doc, "days_of_cover", cover.days_of_cover, now)] if cover else []
-        found = _findings(line, confs.get(line.key, []), line.po_number in shipped_pos, transit, today, now)
-        for reason, (summary, evidence) in found.items():
-            case_id = f"{line.po_number}-{line.po_line}-{reason.value}"
-            existing = store.get_case(case_id)
-            fields = dict(priority=priority, summary=summary, owner_email=_owner_email(line.buyer, people),
-                          updated_at=now)
-            if existing:
-                kept = [e for e in existing.evidence if e.source_doc.startswith("email:")]
-                case = existing.model_copy(update={**fields, "evidence": [*evidence, *cover_ev, *kept],
-                                                   "owner_email": existing.owner_email or fields["owner_email"]})
-            else:
-                case = ChaseCase(case_id=case_id, po_number=line.po_number, po_line=line.po_line,
-                                 supplier_id=line.supplier_id, material_id=line.material_id, reason=reason,
-                                 evidence=[*evidence, *cover_ev], created_at=now, **fields)
-            store.save_case(case)
-            cases.append(case)
-    return sorted(cases, key=lambda c: -c.priority)
+        found, checks = triggers(tm, ctx, cand)
+        if not found:
+            continue
+        order, line_no = line["order_number"], str(line["line_numbers"][0])
+        # ponytail: a closed case blocks the same trigger on the line for good; reopen with parent_case_id if needed
+        if _has_open_case(tm.case_db, order, line_no) or _has_case(tm.case_db, order, line_no, found[0]):
+            continue
+        terms = (_tool(tm, ctx, "get_agreed_terms", part_id=line["part_id"], supplier_id=line["supplier_id"])
+                 .get("items") or [{}])[0]
+        case = cs.case_open(
+            tm.case_db, trigger_type=found[0], supplier_id=line["supplier_id"], bundle=_bundle(tm, found, line),
+            order_number=order, line_number=line_no, part_id=line["part_id"],
+            need_date=cand.get("run_out_day") or line.get("requested_date"),
+            snapshot={"line": line, "run_out_day": cand.get("run_out_day"), "run_out_note": cand.get("run_out_note"),
+                      "line_stopper": cand["line_stopper"], "triggers": found, "checks": checks},
+            original_terms={"quantity": line["ordered_qty"], "currency": terms.get("currency") or line.get("currency"),
+                            "unit_price": terms.get("unit_price") if terms.get("supplier_known") else line.get("unit_price"),
+                            "requested_date": line.get("requested_date")},
+            now=tm.clock(), actor="system:detect")
+        opened.append(case)
+    return opened

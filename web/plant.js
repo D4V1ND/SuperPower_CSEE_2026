@@ -1,9 +1,9 @@
-// Plant view: the teammate's globe (../globes/globes.js) driven by /api/plant.
-// Hamburg plant, Suppliers, ports, and each Shipment on its origin -> destination arc, its dot placed by
-// the API's date progress between etd and eta (last_lat/last_lon are not trusted).
+// Plant view: the teammate's globe (../globes/globes.js) driven by /api/plant and /api/parts.
+// The plant, every Supplier with known coordinates, and each Shipment on its Supplier -> plant lane. Shipments
+// carry an ETA but no position, so the lane is drawn whole and the comet only says "on its way".
 import * as THREE from "three";
 import { nightEarth, latLon } from "../globes/globes.js";
-import { api, filterSupplier, coverRisk } from "./app.js";
+import { api, filterSupplier, runOutRisk, daysTo } from "./app.js";
 
 const RISK = { high: "#f0545c", medium: "#e3a23b", low: "#c9d1e0", none: "#5d6575" };
 const ACCENT = "#7b8cff";
@@ -133,7 +133,7 @@ function addLabel(pos, html, cls, onClick) {
   labels.push({ el: d, pos });
 }
 
-function draw(data) {
+function draw(data, parts) {
   if (layer) {
     g.globe.remove(layer);
     layer.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); });
@@ -142,60 +142,44 @@ function draw(data) {
   layer = new THREE.Group(); picks = []; comets = []; labels = [];
   g.globe.add(layer);
 
+  const sups = data.suppliers.filter((s) => s.lat != null && s.lon != null);
   const empty = document.getElementById("plant-empty");
-  empty.hidden = !!(data.plant || data.suppliers.length);
-  empty.innerHTML = `<b>No plant or Supplier data yet</b><span>Sync Acme's data to see Shipments on the globe.</span>`;
+  empty.hidden = !!(data.plant || sups.length);
+  empty.innerHTML = data.hint ? `<b>No data yet</b><span>${esc(data.hint)}</span>`
+    : `<b>No coordinates found</b><span>No CSV under the data root has lat and lon for the plant or a Supplier.</span>`;
 
   const plant = data.plant;
   const sup = Object.fromEntries(data.suppliers.map((s) => [s.supplier_id, s]));
-  const dots = [], heads = [];
 
-  // Shipments: dim full lane, brighter travelled part, dot at today's position
+  // Shipments: Supplier -> plant lane, coloured by the worst Part on board
   const lanes = {};
   for (const sh of data.shipments) {
-    const from = sh.origin_port, to = sh.destination_port;
-    if (from?.lat == null || to?.lat == null) continue;
-    const key = `${from.code}-${to.code}`, k = (lanes[key] = (lanes[key] ?? -1) + 1);
-    const pts = arcPoints(from, to, k * 0.004);
+    const from = sup[sh.supplier_id];
+    if (!plant || from?.lat == null) continue;
+    const k = (lanes[sh.supplier_id] = (lanes[sh.supplier_id] ?? -1) + 1);
+    const pts = arcPoints(from, plant, k * 0.004);
     const color = RISK[sh.risk] || RISK.none;
-    const arrived = sh.progress === 1 || /arriv|deliver/.test(sh.status);
-    const t = arrived ? 1 : sh.status === "booked" ? 0 : sh.progress ?? 0;
-    layer.add(line(pts, color, 0.16));
-    if (t > 0) layer.add(line(pts.slice(0, Math.max(2, Math.round(t * (pts.length - 1)) + 1)), color, 0.6));
-    const pos = along(pts, t);
-    dots.push({ pos, color: sh.status === "booked" ? RISK.none : color });
-    if (t > 0 && t < 1) {
+    layer.add(line(pts, color, sh.arrived ? 0.12 : 0.32));
+    const pos = sh.arrived ? pts[pts.length - 1] : along(pts, 0.5);
+    if (!sh.arrived) {
       const c = new THREE.Sprite(new THREE.SpriteMaterial({ map: glow, color, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
       c.scale.setScalar(0.03); layer.add(c);
-      comets.push({ obj: c, pts, end: t, phase: Math.random() });
+      comets.push({ obj: c, pts, end: 1, phase: Math.random() });
     }
-    const s = sup[sh.supplier_id];
-    picks.push({ pos, supplier: s, tip: `<div class="tt"><b>${esc(sh.shipment_id)}</b><span class="muted">${esc(sh.mode)} · ${esc(sh.status.replaceAll("_", " "))}</span></div>
-      <div>${esc(from.name)} → ${esc(to.name)}</div>
-      <div class="muted">ETD ${fmtDate(sh.etd)} · ETA ${fmtDate(sh.eta)}${sh.progress != null ? ` · ${Math.round(sh.progress * 100)}% of the way` : ""}</div>
-      <div class="muted">${esc(s?.name || sh.supplier_id || "")} · ${esc(sh.material_ids.join(", "))}</div>
-      <div class="${sh.open_cases ? "risk-" + esc(sh.risk) : "muted"}">${sh.open_cases} open case${sh.open_cases === 1 ? "" : "s"} on these Parts</div>` });
-    if (plant && Math.hypot(to.lat - plant.lat, to.lon - plant.lon) > 1) layer.add(line(arcPoints(to, plant), "#8792a8", 0.22));
+    picks.push({ pos, supplier: from, tip: `<div class="tt"><b>${esc(sh.reference || sh.shipment_id)}</b><span class="muted">${esc(String(sh.status || "").replaceAll("_", " "))}</span></div>
+      <div>${esc(from.name)} → ${esc(plant.name)}</div>
+      <div class="muted">ETA ${fmtDate(sh.eta)}${sh.eta_prev && sh.eta_prev !== sh.eta ? ` · was ${fmtDate(sh.eta_prev)}` : ""}</div>
+      <div class="muted">${esc(sh.carries.map(([o, p]) => p === "*" ? o : `${o} · ${p}`).join(", "))}</div>
+      <div class="risk-${esc(sh.risk)}">${sh.risk === "high" ? "Carries a Line Stopper" : sh.risk === "medium" ? "Part runs out within 14 days" : ""}</div>` });
   }
-
-  // ports: small neutral marks
-  const ports = data.ports.filter((p) => p.lat != null && p.code !== plant?.id);
-  for (const p of ports) {
-    const pos = latLon(p.lat, p.lon, 1.005);
-    heads.push({ pos, color: "#6b7385" });
-    picks.push({ pos, tip: `<div class="tt"><b>${esc(p.name)}</b><span class="muted">${esc(p.code)}</span></div>` });
-  }
-  layer.add(points(heads, 4));
-  layer.add(points(dots, 7));
 
   // suppliers: risk-coloured ring + label, click filters the case board
-  const sups = data.suppliers.filter((s) => s.lat != null && s.lon != null);
   layer.add(points(sups.map((s) => ({ pos: latLon(s.lat, s.lon, 1.006), color: RISK[s.risk] || RISK.none })), 10));
   for (const s of sups) {
     const pos = latLon(s.lat, s.lon, 1.006);
-    const tipHtml = `<div class="tt"><b>${esc(s.name)}</b><span class="muted">${esc(s.city || "")} ${esc(s.country)}</span></div>
+    const tipHtml = `<div class="tt"><b>${esc(s.name)}</b><span class="muted">${esc(s.city || "")} ${esc(s.country || "")}</span></div>
       <div class="${s.open_cases ? "risk-" + esc(s.risk) : "muted"}">${s.open_cases} open case${s.open_cases === 1 ? "" : "s"}</div>
-      <div class="muted">${esc(s.contact_name)} · ${esc(s.language)} · lead time ${s.lead_time_days ?? "–"} d</div><div class="hint">Click to filter the case board</div>`;
+      <div class="muted">${esc(s.email || "no email")} ${s.language ? `· ${esc(s.language)}` : ""}</div><div class="hint">Click to filter the case board</div>`;
     picks.push({ pos, supplier: s, tip: tipHtml });
     addLabel(pos, `${esc(s.name)}${s.open_cases ? `<span class="n risk-${esc(s.risk)}">${s.open_cases}</span>` : ""}`, "sup",
       () => filterSupplier(s.supplier_id, s.name));
@@ -205,38 +189,40 @@ function draw(data) {
     const pos = latLon(plant.lat, plant.lon, 1.007);
     layer.add(points([{ pos, color: ACCENT }], 22, glow, { blending: THREE.AdditiveBlending }));
     layer.add(points([{ pos, color: "#ffffff" }], 6));
-    picks.push({ pos, plant: true, tip: `<div class="tt"><b>${esc(plant.name)}</b><span class="muted">${esc(plant.city)}</span></div><div class="muted">Where every Part is needed</div>` });
+    picks.push({ pos, plant: true, tip: `<div class="tt"><b>${esc(plant.name)}</b><span class="muted">${esc(plant.city || "")}</span></div><div class="muted">Where every Part is needed</div>` });
     addLabel(pos, esc(plant.name), "hq");
   }
 
-  const st = (k) => data.shipments.filter((s) => s.status === k).length;
+  const moving = data.shipments.filter((s) => !s.arrived).length;
+  const stoppers = parts.parts.reduce((n, p) => n + p.line_stoppers.length, 0);
   document.getElementById("globe-head").innerHTML = `
     <div class="gh-title">${esc(plant?.name || "Plant")}<span class="muted"> · ${fmtDate(data.today)}</span></div>
-    <div class="gh-stats"><span><b>${data.shipments.length}</b> Shipments</span><span><b>${st("in_transit")}</b> in transit</span>
-      <span><b>${st("booked")}</b> booked</span><span><b>${data.shipments.filter((s) => /arriv/.test(s.status)).length}</b> arrived</span>
-      <span><b>${data.suppliers.length}</b> Suppliers</span></div>`;
-  renderStock(data.stock);
+    <div class="gh-stats"><span><b>${data.shipments.length}</b> Shipments</span><span><b>${moving}</b> on the way</span>
+      <span class="${stoppers ? "risk-high" : ""}"><b>${stoppers}</b> Line Stoppers</span>
+      <span><b>${data.suppliers.length}</b> Suppliers${sups.length < data.suppliers.length ? ` <span class="muted">(${sups.length} on the map)</span>` : ""}</span></div>`;
+  renderParts(parts);
 }
 
-function renderStock(stock) {
+function renderParts({ parts, hint }) {
   const box = document.getElementById("stock");
-  if (!stock.length) { box.innerHTML = `<div class="note">No Stock records yet.</div>`; return; }
-  const max = Math.min(40, Math.max(14, ...stock.map((s) => Math.max(s.days_of_cover ?? 0, s.safety_days ?? 0))));
-  const pct = (x) => `${Math.min(100, (x / max) * 100)}%`;
-  box.innerHTML = stock.map((s) => {
-    const d = s.days_of_cover, risk = coverRisk(d);
-    return `<div class="bar" title="${esc(s.material_id)} · usable ${esc(s.usable_qty)} · need ${esc(s.daily_need)}/day${s.safety_qty != null ? ` · safety ${esc(s.safety_qty)}` : ""}">
-      <div class="t"><span class="name">${esc(s.description || s.material_id)}</span>
-        <span class="num">${d == null ? `<span class="muted">not in plan</span>` : `<b class="risk-${risk}">${d.toFixed(1)}</b> d`}${s.open_cases ? `<span class="cases">${s.open_cases}</span>` : ""}</span></div>
-      <div class="track">${d != null ? `<div class="fill ${risk}" style="width:${pct(d)}"></div>` : ""}
-        ${s.safety_days != null ? `<div class="safe" style="left:${pct(s.safety_days)}" title="safety ${s.safety_days.toFixed(1)} d"></div>` : ""}</div>
+  if (!parts.length) { box.innerHTML = `<div class="note">${esc(hint || "No Parts yet.")}</div>`; return; }
+  const days = parts.map((p) => daysTo(p.run_out_day)).filter((d) => d != null);
+  const max = Math.min(60, Math.max(14, ...days));
+  const pct = (x) => `${Math.max(2, Math.min(100, (x / max) * 100))}%`;
+  box.innerHTML = (hint ? `<div class="note">${esc(hint)}</div>` : "") + parts.map((p) => {
+    const d = daysTo(p.run_out_day), stop = p.line_stoppers.length > 0, risk = runOutRisk(p.run_out_day, stop);
+    const why = p.line_stoppers.map((s) => `Order ${s.order_number} expected ${s.expected_arrival}`).join("; ");
+    return `<div class="bar" title="${esc(p.part_id)} · Stock ${esc(p.stock ?? "–")} · use ${esc(p.daily_use ?? "–")}/day${why ? ` · ${esc(why)}` : ""}${p.note ? ` · ${esc(p.note)}` : ""}">
+      <div class="t"><span class="name">${esc(p.name || p.part_id)}</span>
+        <span class="num">${p.run_out_day ? `<b class="risk-${risk}">${fmtDate(p.run_out_day)}</b> <span class="muted">${d} d</span>` : `<span class="muted">${p.note ? "see note" : "covered"}</span>`}${stop ? `<span class="stop">Line Stopper</span>` : ""}${p.open_cases ? `<span class="cases">${p.open_cases}</span>` : ""}</span></div>
+      <div class="track">${d != null ? `<div class="fill ${risk}" style="width:${pct(d)}"></div>` : ""}</div>
     </div>`;
   }).join("");
 }
 
 export async function show() {
   if (!g) init();
-  try { draw(await api("/api/plant")); }
+  try { const [p, parts] = await Promise.all([api("/api/plant"), api("/api/parts")]); draw(p, parts); }
   catch (e) {
     const empty = document.getElementById("plant-empty");
     empty.hidden = false;

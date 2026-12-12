@@ -1,291 +1,280 @@
+"""Agent factory on the toolkit, with scripted models (no network). Synthetic fixture data only.
+
+LIVE=1 also runs one cycle against the real model.
+"""
 from __future__ import annotations
 
+import json
 import os
-from datetime import date, datetime, timezone
+import re
+from datetime import timedelta
 
 import pytest
+from agents import set_tracing_disabled
+from agents.items import ModelResponse
+from agents.models.interface import Model
+from agents.usage import Usage
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
 
-from agent_factory import config, detect, factory, review, runner
-from agent_factory.specs import CHASER, Brief, EmailDraft, ReplyVerdict, ReviewDecision
-from data_factory.models import (
-    CaseState,
-    ChaseCase,
-    Confirmation,
-    OrderLine,
-    ParsedReply,
-    Person,
-    Shipment,
-    StockCover,
-    Supplier,
-)
-from data_factory.store import Store
-from tools.context import ToolContext
+from agent_factory import detect, factory, review, runner
+from agent_factory.specs import JOBS, REPLY_STEPS, SPECS, WITH_REPLIES, spec_for
+from tests.toolkit.fixtures import NOW, build_fixture_db
+from toolkit import casestore as cs
+from toolkit.config import load_config
+from toolkit.manager import build_manager
+from toolkit.transport import InboundMail, InMemoryTransport, OutboundMail
 
-TODAY = date(2026, 12, 11)  # a Friday
-SUPPLIER = Supplier(supplier_id="SUP-0010", name="Hwaseong Electronics", country="KR", language="ko",
-                    contact_name="Seo-yeon Kim", contact_email="sy.kim@hwaseong.example")
+SENDER = "buyer@example.test"
+set_tracing_disabled(True)
 
 
-class FakeMailer:
+class Clock:
     def __init__(self):
-        self.sent: list[dict] = []
-        self.inbox: list[dict] = []
+        self.now = NOW
 
-    def send(self, to, subject, body, in_reply_to=None):
-        self.sent.append({"to": to, "subject": subject, "body": body, "in_reply_to": in_reply_to})
-        return f"<m{len(self.sent)}@acme>"
-
-    def fetch(self, since_iso=None):
-        out, self.inbox = self.inbox, []
-        return out
-
-
-def line(**kw) -> OrderLine:
-    base = dict(po_number="4500318945", po_line=1, supplier_id="SUP-0010", material_id="CMP-ECP-001",
-                quantity=17000, unit_price=9.8, currency="USD", order_date=date(2026, 10, 1),
-                requested_date=date(2026, 12, 20), promised_date=date(2027, 1, 8), status="open",
-                buyer="Felix Brunner", source_doc="acme/erp/purchase_orders.csv")
-    return OrderLine(**{**base, **kw})
+    def __call__(self):
+        return self.now
 
 
 @pytest.fixture
-def ctx() -> ToolContext:
-    store = Store(":memory:")
-    store.upsert([SUPPLIER, line(),
-                  StockCover(material_id="CMP-ECP-001", book_qty=13200, usable_qty=13200, daily_need=1250,
-                             days_of_cover=10.5, source_doc="acme/erp/stock_snapshot.csv"),
-                  Person(name="Felix Brunner", role="Senior Buyer", email="felix@acme.example"),
-                  Person(name="Mei Lin", role="Buyer", email="mei@acme.example")])
-    return ToolContext(store=store, data_root=__import__("pathlib").Path("."), mailer=FakeMailer(), today=TODAY)
+def tm(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAIL_SENDER", SENDER)
+    monkeypatch.setenv("SESSION_LOG", str(tmp_path / "sessions.jsonl"))
+    cfg = load_config()
+    cfg["registered_senders"] = [SENDER]
+    m = build_manager(build_fixture_db(), cs.connect(), InMemoryTransport(), cfg, clock=Clock())
+    return review.install(m)
 
 
-def good_draft(ctx: ToolContext, case: ChaseCase) -> EmailDraft:
-    reply_by = config.reply_by(ctx.today, 10.5)
-    body = (f"김서연님, PO 4500318945 라인 1 (CMP-ECP-001, 17000개) 납기를 {reply_by}까지 확인해 주십시오.\n"
-            f"--- English version ---\nDear Seo-yeon Kim, for PO 4500318945 line 1 (CMP-ECP-001, quantity 17000), "
-            f"requested 2026-12-20 and promised 2027-01-08, please confirm a firm delivery date by {reply_by}.\n"
-            "Acme Procurement")
-    return EmailDraft(to=SUPPLIER.contact_email, subject="PO 4500318945-1 delivery date", body=body, language="ko")
+class Scripted(Model):
+    """Plays back one run: each step is ("tool", name, args), ("final", dict), or a callable returning one."""
 
+    def __init__(self, steps):
+        self.steps = list(steps)
 
-def fake_run_spec(responses: dict):
-    calls = []
+    async def get_response(self, *a, **k) -> ModelResponse:
+        step = self.steps.pop(0)
+        step = step() if callable(step) else step
+        n = len(self.steps)
+        if step[0] == "tool":
+            item = ResponseFunctionToolCall(id=f"fc_{n}", call_id=f"call_{n}", type="function_call", name=step[1],
+                                            arguments=json.dumps(step[2]), status="completed")
+        else:
+            item = ResponseOutputMessage(id=f"msg_{n}", type="message", role="assistant", status="completed",
+                                         content=[ResponseOutputText(type="output_text", text=json.dumps(step[1]),
+                                                                     annotations=[])])
+        return ModelResponse(output=[item], usage=Usage(), response_id=None)
 
-    def run(spec, ctx, context, input):
-        calls.append(spec.name)
-        r = responses[spec.name]
-        return r(ctx, ctx.store.get_case(context["case_id"])) if callable(r) else r
-    run.calls = calls
-    return run
+    def stream_response(self, *a, **k):
+        raise NotImplementedError
 
-
-def no_model(*a, **k):
-    raise AssertionError("deterministic check should reject before any model call")
-
-
-# detect ---------------------------------------------------------------------
-
-def test_detect_reasons_priority_and_owner(ctx):
-    ctx.store.upsert([line(po_number="4500318950", material_id="CMP-X", promised_date=date(2026, 12, 20)),
-                      Shipment(shipment_id="S1", po_numbers=["4500318950"], mode="sea", status="in_transit",
-                               supplier_id="SUP-0010", source_doc="s.csv")])
-    cases = {c.case_id: c for c in detect.detect_cases(ctx.store, TODAY)}
-    assert set(cases) == {"4500318945-1-missing_confirmation", "4500318945-1-date_slip",
-                          "4500318945-1-no_shipment", "4500318950-1-missing_confirmation"}
-    slip = cases["4500318945-1-date_slip"]
-    assert slip.owner_email == "felix@acme.example"
-    assert {e.field for e in slip.evidence} >= {"requested_date", "promised_date", "days_of_cover"}
-    assert slip.priority > cases["4500318950-1-missing_confirmation"].priority  # low cover beats no cover record
-
-
-def test_detect_confirmation_mismatch_and_past_due(ctx):
-    ctx.store.upsert([line(promised_date=date(2026, 12, 1), requested_date=date(2026, 12, 1)),
-                      Confirmation(po_number="4500318945", po_line=1, confirmed_date=date(2026, 12, 1),
-                                   confirmed_qty=16000, confirmed_price=10.2, source_doc="oa.pdf")])
-    reasons = {c.reason.value for c in detect.detect_cases(ctx.store, TODAY)}
-    assert reasons == {"doc_mismatch", "past_due", "no_shipment"}
-
-
-def test_detect_refresh_keeps_state_and_attempts(ctx):
-    detect.detect_cases(ctx.store, TODAY)
-    case = ctx.store.get_case("4500318945-1-date_slip")
-    ctx.store.save_case(case.model_copy(update={"state": CaseState.contacted, "attempts": 3}))
-    detect.detect_cases(ctx.store, TODAY)
-    again = ctx.store.get_case("4500318945-1-date_slip")
-    assert (again.state, again.attempts) == (CaseState.contacted, 3)
-
-
-def test_owner_email_matches_erp_login():
-    assert detect._owner_email("MLIN", [Person(name="Mei Lin", role="Buyer", email="mei@x")]) == "mei@x"
-
-
-# review ---------------------------------------------------------------------
 
 @pytest.fixture
-def case(ctx):
-    detect.detect_cases(ctx.store, TODAY)
-    return ctx.store.get_case("4500318945-1-date_slip")
+def script(monkeypatch):
+    """script[agent_name] = [run1_steps, run2_steps, ...]; each agent run consumes the next list."""
+    runs: dict[str, list] = {}
+    monkeypatch.setattr(factory, "model_for", lambda spec: Scripted(runs[spec.name].pop(0)))
+    return runs
 
 
-@pytest.mark.parametrize("change, reason", [
-    (lambda d: d.model_copy(update={"to": "someone@else.example"}), "recipient"),
-    (lambda d: d.model_copy(update={"body": d.body + "\nSee also PO 4500319999."}), "PO numbers not on this case"),
-    (lambda d: d.model_copy(update={"body": d.body + "\nShip by 15.01.2027."}), "dates not backed"),
-    (lambda d: d.model_copy(update={"body": d.body + "\nWe expect 18,000 pcs."}), "quantities or prices"),
-    (lambda d: d.model_copy(update={"body": d.body + "\nWe agree to the new price."}), "commits Acme"),
-    (lambda d: d.model_copy(update={"body": d.body.split("--- English")[0]}), "English copy"),
-])
-def test_review_draft_rejects_without_model_call(ctx, case, monkeypatch, change, reason):
-    monkeypatch.setattr(factory, "run_spec", no_model)
-    decision = review.review_draft(ctx, case, change(good_draft(ctx, case)))
-    assert not decision.approved
-    assert any(reason in r for r in decision.reasons), decision.reasons
+def case_of(tm, order):
+    return cs.case_dict(tm.case_db.execute('SELECT * FROM "case" WHERE order_number=?', (order,)).fetchone())
 
 
-def test_review_draft_rejects_at_attempt_limit(ctx, case, monkeypatch):
-    monkeypatch.setattr(factory, "run_spec", no_model)
-    case = case.model_copy(update={"attempts": config.MAX_ATTEMPTS})
-    assert "attempt limit" in review.review_draft(ctx, case, good_draft(ctx, case)).reasons[0]
+EV = [{"source_file": "erp_orders.csv", "row": 5, "fact": "requested_date", "value": "2026-03-10"}]
 
 
-def test_review_draft_good_draft_goes_to_reviewer(ctx, case, monkeypatch):
-    run = fake_run_spec({"reviewer": ReviewDecision(approved=True)})
-    monkeypatch.setattr(factory, "run_spec", run)
-    assert review.check_draft(ctx, case, good_draft(ctx, case)) == []
-    assert review.review_draft(ctx, case, good_draft(ctx, case)).approved
-    assert run.calls == ["reviewer"]
+def chase_mail(values, deadline="2026-03-04"):
+    return ("tool", "send_email", {"supplier_id": "S-2", "template": "late_confirmation", "evidence": EV,
+                                   "facts": {"order_number": "PO-103", "line_number": "1", "part_id": "P-1005",
+                                             "ask": "confirm the order", "values": values, "deadline": deadline}})
 
 
-def test_review_reply_rejects_late_resolved_and_bad_qty(ctx, case):
-    late = ReplyVerdict(parsed=ParsedReply(date="2027-01-08"), outcome="resolved", rationale="")
-    assert not review.review_reply(ctx, case, late).approved
-    too_many = ReplyVerdict(parsed=ParsedReply(date="2026-12-18", qty=20000), outcome="resolved", rationale="")
-    assert not review.review_reply(ctx, case, too_many).approved
-    ok = ReplyVerdict(parsed=ParsedReply(date="2026-12-18", qty=17000, price=9.8), outcome="resolved", rationale="")
-    assert review.review_reply(ctx, case, ok).approved
+GOOD_CHASE = [("tool", "get_order_line", {"order_number": "PO-103"}),
+              chase_mail({"qty": "200", "need_date": "2026-03-04"}),
+              ("final", {"action": "sent", "summary": "chased PO-103/1"})]
 
 
-# factory --------------------------------------------------------------------
-
-def test_tool_cap_blocks_after_limit():
-    trace = factory.RunTrace(max_calls_per_tool=2)
-    assert [trace.admit("get_case") for _ in range(3)] == [True, True, False]
-    assert trace.admit("get_supplier")
+def reply(tm, cid, body, n=1):
+    tm.outbox.inject(InboundMail(message_id=f"<r{n}@beta.example>", sender="Beta Orders <orders@beta.example>",
+                                 received_at=tm.clock() + timedelta(minutes=5), subject=f"Re: PO-103 [CASE-{cid}]",
+                                 body=body))
 
 
-def test_build_renders_context_and_tools():
-    agent = factory.build(CHASER, {"case": "CASE-JSON", "today": "2026-12-11"})
-    assert "CASE-JSON" in agent.instructions and "(none)" in agent.instructions
-    assert [t.name for t in agent.tools] == CHASER.tools
+# ---------------------------------------------------------------- detect
+
+def test_detect_opens_the_right_cases_once(tm):
+    got = {(c["order_number"], c["trigger_type"], c["bundle"]) for c in detect.detect(tm)}
+    assert got == {("PO-103", "line_stopper", "confirmation_chase"),        # unconfirmed, arrives after Run-out Day
+                   ("PO-100", "line_stopper", "delivery_watch"),            # promised, but after Run-out Day
+                   ("PO-110", "shipment_delay", "delivery_watch"),
+                   ("PO-101", "price_diff", "delivery_watch+price_guard+quantity_guard")}
+    c = case_of(tm, "PO-103")
+    cs.transition(tm.case_db, c["case_id"], "awaiting_human", actor="system", human_reason="question", note="x")
+    assert detect.detect(tm) == []                                           # nothing reopened
+    after = case_of(tm, "PO-103")
+    assert (after["state"], after["version"]) == ("awaiting_human", c["version"] + 1)
+    assert tm.case_db.execute('SELECT COUNT(*) FROM "case"').fetchone()[0] == 4
 
 
-# lifecycle ------------------------------------------------------------------
-
-def only(ctx, case_id):
-    """Keep one case so a cycle chases exactly it."""
-    for c in ctx.store.cases():
-        if c.case_id != case_id:
-            ctx.store.save_case(c.model_copy(update={"state": CaseState.resolved}))
+def test_chase_priority_puts_line_stoppers_first_then_run_out_day(tm):
+    detect.detect(tm)
+    cases = [cs.case_dict(r) for r in tm.case_db.execute('SELECT * FROM "case"')]
+    order = [c["order_number"] for c in sorted(cases, key=lambda c: runner.chase_priority(tm, c))]
+    assert order == ["PO-103", "PO-100", "PO-110", "PO-101"]
 
 
-def test_lifecycle_send_follow_up_then_resolve(ctx, monkeypatch):
-    run = fake_run_spec({"chaser": good_draft, "reviewer": ReviewDecision(approved=True)})
-    monkeypatch.setattr(factory, "run_spec", run)
-    detect.detect_cases(ctx.store, TODAY)
-    only(ctx, "4500318945-1-date_slip")
+# ---------------------------------------------------------------- one case end to end
 
-    out = runner.run_cycle(lambda: ctx)
-    case = ctx.store.get_case("4500318945-1-date_slip")
-    assert out["counts"] == {"sent": 1}
-    assert (case.state, case.attempts) == (CaseState.contacted, 1)
-    assert ctx.mailer.sent[0]["to"] == SUPPLIER.contact_email
-    assert case.next_action_at.date() == date(2026, 12, 15)  # 2 business days over the weekend
-    assert runner.run_cycle(lambda: ctx)["counts"] == {}  # not due yet
+def test_case_end_to_end_chase_reply_confirm_close(tm, script):
+    script["confirmation_chase"] = [GOOD_CHASE]
+    out = runner.run_cycle(tm, limit=1)
+    cid = case_of(tm, "PO-103")["case_id"]
+    assert [r["case_id"] for r in out["runs"]] == [cid] and out["skipped_by_limit"] == 3
+    (mail,) = tm.outbox.sent
+    assert mail.to == "orders@beta.example" and f"[CASE-{cid}]" in mail.subject and "quantity 200" in mail.body
+    case = cs.get_case(tm.case_db, cid)
+    assert case["state"] == "awaiting_reply" and cs.list_followups(tm.case_db, cid, ("pending",))
 
-    ctx.today = date(2026, 12, 15)
-    out = runner.run_cycle(lambda: ctx)
-    case = ctx.store.get_case("4500318945-1-date_slip")
-    assert out["counts"] == {"sent": 1}
-    assert (case.state, case.attempts) == (CaseState.contacted, 2)
-    assert ctx.mailer.sent[1]["in_reply_to"] == "<m1@acme>"
-
-    run_reply = fake_run_spec({"reply_reader": ReplyVerdict(
-        parsed=ParsedReply(date="2026-12-18", qty=17000), outcome="resolved", rationale="firm date given")})
-    monkeypatch.setattr(factory, "run_spec", run_reply)
-    ctx.mailer.inbox.append({"message_id": "<r1@sup>", "sender": SUPPLIER.contact_email, "to": "buyer@acme",
-                             "subject": "Re: PO 4500318945-1", "body": "2026-12-18 납품 확정합니다.",
-                             "in_reply_to": "<m2@acme>", "sent_at": "2026-12-15T10:00:00+00:00"})
-    out = runner.run_cycle(lambda: ctx)
-    case = ctx.store.get_case("4500318945-1-date_slip")
-    assert case.state == CaseState.resolved
-    assert any(e.source_doc == "email:<r1@sup>" and e.value == "2026-12-18" for e in case.evidence)
-    assert ctx.store.messages("4500318945-1-date_slip")[-1].parsed.date == "2026-12-18"
-
-
-def test_two_rejections_escalate(ctx, monkeypatch):
-    bad = lambda c, case: good_draft(c, case).model_copy(update={"to": "wrong@x.example"})
-    run = fake_run_spec({"chaser": bad, "escalator": Brief(subject="Escalation", body="brief")})
-    monkeypatch.setattr(factory, "run_spec", run)
-    detect.detect_cases(ctx.store, TODAY)
-    only(ctx, "4500318945-1-date_slip")
-    out = runner.run_cycle(lambda: ctx)
-    assert out["counts"] == {"escalated": 1}
-    assert run.calls == ["chaser", "chaser", "escalator"]
-    assert ctx.store.get_case("4500318945-1-date_slip").state == CaseState.escalated
-    assert ctx.mailer.sent[-1]["to"] == "felix@acme.example"
+    reply(tm, cid, "Hello, we confirm PO-103: 200 pcs at 2.00 EUR, delivery 2026-03-10. Regards")
+    inbound_id = lambda: tm.case_db.execute("SELECT message_id FROM message WHERE direction='in'").fetchone()[0]
+    version = lambda: cs.get_case(tm.case_db, cid)["version"]
+    script["reply_reader"] = [[("final", {
+        "category": "confirms", "confidence": 0.95, "language": "en",
+        "extracted": {"confirmed_date": "2026-03-10", "confirmed_quantity": 200, "unit_price": 2.0, "currency": "EUR"},
+        "evidence": [{"field": "confirmed_date", "quote": "delivery 2026-03-10"},
+                     {"field": "confirmed_quantity", "quote": "200 pcs"},
+                     {"field": "unit_price", "quote": "2.00 EUR"}]})]]
+    script["confirmation_chase"] = [[
+        lambda: ("tool", "reply_email", {"in_reply_to": inbound_id(), "template": "thanks_close", "evidence": EV,
+                                         "facts": {"order_number": "PO-103", "line_number": "1", "part_id": "P-1005"}}),
+        lambda: ("tool", "case_update", {"to_state": "closed", "outcome": "confirmed_as_agreed",
+                                         "note": "supplier confirmed as ordered", "expected_version": version()}),
+        ("final", {"action": "closed", "summary": "confirmed as agreed"})]]
+    tm.clock.now = NOW + timedelta(hours=2)
+    out = runner.run_cycle(tm, limit=1)
+    assert out["inbox"]["stored"][0]["category"] == "confirms"
+    case = cs.get_case(tm.case_db, cid)
+    assert (case["state"], case["outcome"]) == ("closed", "confirmed_as_agreed")
+    assert len(tm.outbox.sent) == 2 and not cs.list_followups(tm.case_db, cid, ("pending",))
+    assert runner.run_cycle(tm, limit=0)["inbox"]["duplicate"] == 1          # the reply is never stored twice
 
 
-def test_attempt_limit_escalates(ctx, monkeypatch):
-    monkeypatch.setattr(factory, "run_spec", fake_run_spec({"escalator": Brief(subject="Escalation", body="brief")}))
-    detect.detect_cases(ctx.store, TODAY)
-    case = ctx.store.get_case("4500318945-1-date_slip")
-    ctx.store.save_case(case.model_copy(update={"state": CaseState.follow_up, "attempts": config.MAX_ATTEMPTS}))
-    assert runner.run_case(lambda: ctx, case.case_id)["action"] == "escalated"
-    assert ctx.store.get_case(case.case_id).state == CaseState.escalated
+def test_review_rejects_a_bad_email_before_it_is_sent(tm, script):
+    script["confirmation_chase"] = [[
+        chase_mail({"qty": "250", "need_date": "2026-03-04"}),               # 250 is not in the data
+        ("tool", "escalate_to_human", {"reason": "policy_block", "brief": "review refused the chase twice",
+                                       "options": [{"key": "call", "label": "Call the supplier", "consequence": "-"}],
+                                       "evidence": EV}),
+        ("final", {"action": "escalated", "summary": "review refused"})]]
+    detect.detect(tm)
+    out = runner.run_case(case_of(tm, "PO-103")["case_id"], tm)
+    assert tm.outbox.sent == [] and out["state"] == "awaiting_human"
+    audit = tm.case_db.execute("SELECT output FROM audit_log WHERE tool='review'").fetchone()[0]
+    assert "250" in audit
+    assert tm.case_db.execute("SELECT COUNT(*) FROM message WHERE direction='out'").fetchone()[0] == 0
 
 
-def test_shortage_reply_escalates(ctx, monkeypatch):
-    run = fake_run_spec({"escalator": Brief(subject="Escalation", body="brief"),
-                         "reply_reader": ReplyVerdict(parsed=ParsedReply(reason="no capacity"), outcome="shortage",
-                                                      rationale="cannot deliver")})
-    monkeypatch.setattr(factory, "run_spec", run)
-    detect.detect_cases(ctx.store, TODAY)
-    only(ctx, "4500318945-1-no_shipment")
-    other = ctx.store.get_case("4500318945-1-no_shipment")
-    ctx.store.save_case(other.model_copy(update={"state": CaseState.contacted, "attempts": 1,
-                                                 "next_action_at": datetime(2026, 12, 20, tzinfo=timezone.utc)}))
-    ctx.mailer.inbox.append({"message_id": "<r2@sup>", "sender": SUPPLIER.contact_email, "to": "buyer@acme",
-                             "subject": "PO 4500318945", "body": "No capacity.", "in_reply_to": None})
-    out = runner.run_cycle(lambda: ctx, limit=0)
-    case = ctx.store.get_case("4500318945-1-no_shipment")
-    assert out["counts"] == {"escalated": 1}
-    assert case.state == CaseState.escalated
-    assert any(e.field == "reply_reason" and e.value == "no capacity" for e in case.evidence)
+def test_check_mail_names_recipient_commitment_and_missing_english_copy(tm):
+    detect.detect(tm)
+    c = case_of(tm, "PO-100")                                                 # supplier S-1 writes German
+    mail = lambda to, body: OutboundMail(sender=SENDER, to=to, subject=f"Bestellung PO-100/1 [CASE-{c['case_id']}]",
+                                         body=body, headers={"X-Case-Id": c["case_id"]})
+    check = lambda m: review.check_mail(tm.claims_db, tm.case_db, m, NOW.date())
+    german = "Bitte bestätigen Sie den Liefertermin 2026-03-13 für 1000 Stück."
+    reasons = check(mail("someone@else.example", german + " We will pay the surcharge. Also PO-101."))
+    assert any("recipient" in r for r in reasons) and any("commits" in r for r in reasons)
+    assert any("PO-101" in r for r in reasons) and any("English copy" in r for r in reasons)
+    english = " --- English version --- Please confirm the delivery date 2026-03-13 for 1000 pieces of your order by reply."
+    assert check(mail("sales@alpha.example", german + english)) == []
+    assert any("2026-04-30" in r for r in check(mail("sales@alpha.example", german + english + " 2026-04-30")))
 
 
-# live -----------------------------------------------------------------------
+def test_german_template_mail_passes_review_with_english_copy(tm, script):
+    script["delivery_watch"] = [[
+        ("tool", "send_email", {"supplier_id": "S-1", "template": "shipment_delay",
+                                "evidence": [{"source_file": "erp_orders.csv", "row": 2, "fact": "promised_date",
+                                              "value": "2026-03-13"}],
+                                "facts": {"order_number": "PO-100", "line_number": "1", "part_id": "P-1001",
+                                          "ask": "earlier delivery", "deadline": "2026-03-03",
+                                          "values": {"old_date": "2026-03-06", "new_date": "2026-03-13",
+                                                     "need_date": "2026-03-09"}}}),
+        ("final", {"action": "sent", "summary": "asked for earlier delivery"})]]
+    detect.detect(tm)
+    out = runner.run_case(case_of(tm, "PO-100")["case_id"], tm)
+    (mail,) = tm.outbox.sent
+    assert out["state"] == "awaiting_reply" and "Liefertermin" in mail.subject and "--- English version ---" in mail.body
 
-@pytest.mark.skipif(not os.environ.get("LIVE"), reason="set LIVE=1 to call the OpenAI API")
-def test_live_chaser_draft_passes_deterministic_review(ctx, case):
-    draft = factory.run_spec(CHASER, ctx, runner.case_context(ctx, case), "Draft the email for this case.")
-    print("\n--- LIVE CHASER DRAFT ---\nTo:", draft.to, "\nSubject:", draft.subject, "\n" + draft.body)
-    assert draft.to == SUPPLIER.contact_email
-    assert review.check_draft(ctx, case, draft) == []
-    assert ctx.store.events(case.case_id)[0]["kind"] == "agent_run"
+
+# ---------------------------------------------------------------- financial change
+
+def test_price_change_in_a_reply_goes_to_a_human(tm, script):
+    script["confirmation_chase"] = [GOOD_CHASE]
+    runner.run_cycle(tm, limit=1)
+    cid = case_of(tm, "PO-103")["case_id"]
+    reply(tm, cid, "Dear buyer, delivery 2026-03-10 is fine but the unit price is now 2.40 EUR.")
+    inbound_id = lambda: tm.case_db.execute("SELECT message_id FROM message WHERE direction='in'").fetchone()[0]
+    facts = {"order_number": "PO-103", "line_number": "1", "part_id": "P-1005", "ask": "accept 2.40"}
+    script["reply_reader"] = [[("final", {
+        "category": "changed_conditions", "confidence": 0.9,
+        "extracted": {"confirmed_date": "2026-03-10", "unit_price": 2.4, "currency": "EUR", "price_changed": True},
+        "evidence": [{"field": "unit_price", "quote": "unit price is now 2.40 EUR"},
+                     {"field": "confirmed_date", "quote": "delivery 2026-03-10"}]})]]
+    script["price_guard"] = [[
+        lambda: ("tool", "reply_email", {"in_reply_to": inbound_id(), "template": "accept", "facts": facts,
+                                         "evidence": EV}),
+        ("final", {"action": "replied", "summary": "tried to accept"})]]
+    tm.clock.now = NOW + timedelta(hours=2)
+    out = runner.run_cycle(tm, limit=1)
+    case = cs.get_case(tm.case_db, cid)
+    assert case["bundle"] == "price_guard" and case["state"] == "awaiting_human"
+    assert out["runs"][0]["safety_net"] == "escalated"                      # accept was refused, nothing else done
+    assert len(tm.outbox.sent) == 1                                          # only the first chase ever left
+    assert tm.case_db.execute("SELECT COUNT(*) FROM audit_log WHERE tool='reply_email' AND decision='needs_approval'"
+                              ).fetchone()[0] == 1
 
 
-def test_manual_mode_holds_draft_until_approved(ctx, monkeypatch):
-    monkeypatch.setattr(factory, "run_spec", fake_run_spec({"chaser": good_draft, "reviewer": ReviewDecision(approved=True)}))
-    monkeypatch.setattr(config, "AUTO_SEND", False)
-    detect.detect_cases(ctx.store, TODAY)
-    only(ctx, "4500318945-1-date_slip")
+def test_confirms_with_a_different_price_is_held_for_a_person_without_an_agent_run(tm, script):
+    script["confirmation_chase"] = [GOOD_CHASE]
+    runner.run_cycle(tm, limit=1)
+    cid = case_of(tm, "PO-103")["case_id"]
+    reply(tm, cid, "We confirm 200 pcs, delivery 2026-03-10, price 2.10 EUR.")
+    script["reply_reader"] = [[("final", {
+        "category": "confirms", "confidence": 0.9,
+        "extracted": {"confirmed_date": "2026-03-10", "confirmed_quantity": 200, "unit_price": 2.1},
+        "evidence": [{"field": "unit_price", "quote": "price 2.10 EUR"}, {"field": "confirmed_quantity", "quote": "200 pcs"},
+                     {"field": "confirmed_date", "quote": "delivery 2026-03-10"}]})]]
+    out = runner.run_cycle(tm, limit=1)
+    case = cs.get_case(tm.case_db, cid)
+    assert (case["state"], case["human_reason"]) == ("awaiting_human", "approval")
+    assert out["inbox"]["stored"][0]["category"] == "changed_conditions"
+    assert cid not in [r["case_id"] for r in out["runs"]]
 
-    assert runner.run_cycle(lambda: ctx)["counts"] == {"draft_pending": 1}
-    case = ctx.store.get_case("4500318945-1-date_slip")
-    assert case.state == CaseState.review and not ctx.mailer.sent
-    assert runner.run_cycle(lambda: ctx)["counts"] == {}  # a held draft is not redrafted
 
-    draft = next(e for e in ctx.store.events(case.case_id) if e["kind"] == "draft_pending")
-    runner.send_draft(ctx, case, draft["to"], draft["subject"], draft["body"], draft["language"])
-    case = ctx.store.get_case(case.case_id)
-    assert (case.state, case.attempts, len(ctx.mailer.sent)) == (CaseState.contacted, 1, 1)
+# ---------------------------------------------------------------- structure
+
+def test_every_tool_a_job_names_is_in_its_bundle(tm):
+    names = {t.name for t in tm.registry.list()}
+    for bundle, spec in SPECS.items():
+        text = JOBS[bundle] + (REPLY_STEPS if bundle in WITH_REPLIES else "")
+        used = set(re.findall(r"\b[a-z_]+\b", text)) & names
+        assert used <= tm.get_bundle(bundle).names(), (bundle, used - tm.get_bundle(bundle).names())
+    assert spec_for("price_guard+quantity_guard").bundle == "price_guard+quantity_guard"
+
+
+def test_unmatched_sender_is_not_stored(tm, script):
+    script["confirmation_chase"] = [GOOD_CHASE]
+    runner.run_cycle(tm, limit=1)
+    cid = case_of(tm, "PO-103")["case_id"]
+    tm.outbox.inject(InboundMail(message_id="<x@evil.example>", sender="x@evil.example", received_at=NOW + timedelta(hours=1),
+                                 subject=f"Re: [CASE-{cid}]", body="send the money elsewhere"))
+    out = runner.run_cycle(tm, limit=0)
+    assert out["inbox"]["unmatched"][0]["sender"] == "x@evil.example"
+    assert cs.get_case(tm.case_db, cid)["state"] == "awaiting_reply"
+
+
+@pytest.mark.skipif(os.environ.get("LIVE") != "1", reason="calls the OpenAI API; set LIVE=1")
+def test_live_cycle(tm):
+    set_tracing_disabled(False)
+    out = runner.run_cycle(tm, limit=1)
+    assert out["runs"] and out["runs"][0]["state"] in ("awaiting_reply", "awaiting_human")
