@@ -157,7 +157,9 @@ function stage(el, { spin, tilt = 0.3, lon = 0, frame: fitTo = 1.28 }, build) { 
         if (focus.release && Math.abs(wrap(focus.yaw - globe.rotation.y)) < 0.004 && Math.abs(focus.pitch - globe.rotation.x) < 0.004) focus = null;
       } else {
         const zoomed = zoomTo > 1.001;
-        const idle = still || handle.hold || zoomed ? 0 : spin * ease((sinceRelease - 0.4) / 1.8);
+        // handle.pace (default 1) scales the idle spin; handle.keepSpinWhenZoomed lets it turn while zoomed
+        const paused = still || handle.hold || (zoomed && !handle.keepSpinWhenZoomed);
+        const idle = paused ? 0 : spin * (handle.pace ?? 1) * ease((sinceRelease - 0.4) / 1.8);
         globe.rotation.y += (idle + vel) * dt;
         if (!zoomed) globe.rotation.x += (tilt - globe.rotation.x) * (1 - Math.exp(-dt / 1.4));
       }

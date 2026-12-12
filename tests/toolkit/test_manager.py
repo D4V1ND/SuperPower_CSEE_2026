@@ -220,6 +220,28 @@ def test_gate5_financial_blocks_any_price_change(env, args):
     assert not calls
 
 
+def test_gate5_an_approval_lets_one_email_with_exactly_its_figures_through(env):
+    tm, calls, cdb = env
+    accept = lambda price, **kw: {**mail("accept", facts={"values": {"new_price": price}}, **kw), "in_reply_to": "M1"}
+    cdb.execute("CREATE TABLE approval(approval_id INTEGER PRIMARY KEY, case_id TEXT, terms TEXT, used_message_id TEXT)")
+    cdb.execute("INSERT INTO approval(case_id, terms) VALUES ('C1', '{\"unit_price\": \"23.10\", \"currency\": \"EUR\", \"quantity\": \"37500\"}')")
+    assert tm.call("price_guard", "reply_email", accept("23.50"), "C1", "a1")["gate"] == "financial"   # another figure
+    assert tm.call("price_guard", "reply_email", accept("23.10", note="We accept 25.00"), "C1", "a1")["gate"] == "financial"
+    for note in ("We accept 2310 EUR per piece.", "We accept 23.10 USD.",              # a shuffled figure, another currency
+                 "We accept 23.10 EUR, and 9 EUR for 2026 extra pieces in 3 days."):    # figures from nowhere
+        assert tm.call("price_guard", "reply_email", accept("23.10", note=note), "C1", "a1")["gate"] == "financial", note
+    assert tm.call("price_guard", "reply_email", accept("23.10", note="We accept 23,10 EUR for 37,500 pcs."), "C1", "a1")["ok"]
+    assert cdb.execute("SELECT used_message_id FROM approval").fetchone()[0]      # spent once sent
+    again = tm.call("price_guard", "reply_email", accept("23.10", note="Again: 23.10"), "C1", "a1")
+    assert again["gate"] == "financial" and len(calls) == 1                     # a second email is blocked
+
+    # an email with the approved figures spends the approval even when the gate itself had nothing to stop
+    cdb.execute("INSERT INTO approval(case_id, terms) VALUES ('C1', '{\"unit_price\": \"23.10\"}')")
+    quiet = {**mail("clarify", facts={"values": {"new_unit_price": "23.10"}}), "in_reply_to": "M1"}
+    assert tm.call("price_guard", "reply_email", quiet, "C1", "a1")["ok"]
+    assert cdb.execute("SELECT count(*) FROM approval WHERE used_message_id IS NULL").fetchone()[0] == 0
+
+
 def test_gate5_restating_agreed_terms_allowed(env):
     r = env[0].call("price_guard", "send_email",
                     mail("price_pushback", facts={"values": {"contract_price": "1.82", "ordered_price": "1.90"}}),

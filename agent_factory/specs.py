@@ -34,7 +34,16 @@ Rules that always hold:
   starts with "review:", fix exactly what it names and try once more; if it fails again, escalate_to_human.
 - Anything financial needs a human: accepting or countering a price, a quantity change that changes spend,
   payment terms, a new order, a supplier switch. You may restate the Agreed Terms and ask the Supplier to confirm
-  them. For everything else financial, call escalate_to_human with 2 to 4 options and a recommendation.
+  them. For everything else financial, call escalate_to_human with 2 to 4 options and a recommendation. An option
+  that accepts new figures carries them in terms ({"unit_price": "23.10", "currency": "EUR"}, plus "quantity" if it
+  changes) and shows them in its label ("Accept 23.10 EUR"). When a person picks it, case_get shows the approval as
+  an answered question: then send exactly one reply_email (template accept) whose facts.values carry new_price (and
+  new_quantity) equal to the approved figures, naming no other figure. Any other figure, or a second email, is blocked.
+- Ask people as little as possible: at most 3 times per case, then the case is handed to its owner and you stop.
+  Ask everything at once: add each other open point with case_add_question (with options) before you escalate;
+  they go out together with the escalation as numbered points. Give options, not open questions, wherever you
+  can. The third time is the last: include a safe option (hold the agreed terms, or close); it applies if nobody
+  replies, so it may never accept a price or spend money.
 - After an email is sent, call schedule_followup (after_hours 24, or 4 to 8 for a Line Stopper; reason "no_reply";
   anchor_message_id = the message_id the send returned).
 - Errors: not_allowed or needs_approval -> do not retry, escalate_to_human (reason policy_block unless a better
@@ -58,7 +67,7 @@ change it.
   clarify) asking for an earlier or partial delivery, or escalate_to_human (reason changed_conditions, flags
   [date_changed]) if you already asked once.
 - changed_conditions with price_changed or quantity_changed: escalate_to_human (reason changed_conditions, with the
-  flags). Never accept, never counter.
+  flags). Never accept, never counter, unless a person approved exact figures (see above).
 - cannot_deliver: escalate_to_human (reason cannot_deliver).
 """
 
@@ -87,7 +96,8 @@ line_number). If the verdict is WITHIN_TOLERANCE or BELOW_CONTRACT, audit_note a
 send_email with template price_pushback and values ordered_price (checked_price), contract_price (contract_price),
 currency. Then schedule_followup.
 After a reply with a price: check_price with offered_price, then escalate_to_human (reason changed_conditions,
-flags [price_changed]) with options such as hold the Agreed Terms or accept the new price, recommending to hold.""",
+flags [price_changed]) with options such as hold the Agreed Terms or accept the new price (with terms and the figure
+in the label), recommending to hold.""",
     "quantity_guard": """\
 Job: the confirmed or delivered quantity differs from the order. Get the Supplier to confirm the ordered quantity.
 When wake_reason is opened: get_order_line, check_quantity, get_run_out. Then send_email with template
