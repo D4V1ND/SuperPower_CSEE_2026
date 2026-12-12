@@ -1,4 +1,6 @@
-// Four interactive 3D globes. Each export mounts into a sized element and returns { dispose }.
+// Four interactive 3D globes. Each export mounts into a sized element and returns a handle:
+//   { dispose, scene, globe, camera, canvas, onFrame(fn), hold }  (add markers to `globe` with latLon;
+//   onFrame(fn) runs fn(dt, time) after each spin step; set hold = true to pause the idle spin).
 //   import { nightEarth, wireEarth, dayEarth, routeGlobe } from './globes.js'
 //   const g = routeGlobe(document.querySelector('#globe'));  ...  g.dispose();
 // Needs an import map entry for "three" (see index.html).
@@ -73,6 +75,8 @@ function stage(el, { spin, tilt = 0.3, lon = 0 }, build) {
   scene.add(globe);
   const ctx = { scene, globe, camera, renderer, time: 0 };
   const update = build(ctx) || (() => {});
+  const hooks = [];
+  const handle = { scene, globe, camera, canvas, hold: false, onFrame: fn => hooks.push(fn) };
 
   const fit = () => {
     const w = el.clientWidth || 1, h = el.clientHeight || 1;
@@ -126,17 +130,18 @@ function stage(el, { spin, tilt = 0.3, lon = 0 }, build) {
     if (!dragging) {
       sinceRelease += dt;
       vel *= Math.exp(-dt / 0.65);
-      const idle = still ? 0 : spin * ease((sinceRelease - 0.4) / 1.8);
+      const idle = still || handle.hold ? 0 : spin * ease((sinceRelease - 0.4) / 1.8);
       globe.rotation.y += (idle + vel) * dt;
       globe.rotation.x += (tilt - globe.rotation.x) * (1 - Math.exp(-dt / 1.4));
     }
     update(ctx, dt);
+    for (const fn of hooks) fn(dt, ctx.time);
     renderer.render(scene, camera);
     raf = requestAnimationFrame(frame);
   };
   raf = requestAnimationFrame(frame);
 
-  return {
+  return Object.assign(handle, {
     dispose() {
       cancelAnimationFrame(raf);
       ro.disconnect();
@@ -150,7 +155,7 @@ function stage(el, { spin, tilt = 0.3, lon = 0 }, build) {
       renderer.dispose();
       canvas.remove();
     },
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------------------------

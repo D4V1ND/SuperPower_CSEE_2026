@@ -320,4 +320,5 @@ def plant():
     }
 
 
+app.mount("/globes", StaticFiles(directory=ROOT / "globes"), name="globes")
 app.mount("/", StaticFiles(directory=ROOT / "web", html=True), name="web")
