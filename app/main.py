@@ -5,6 +5,10 @@ the endpoints that need them, so the app starts while they are still being built
 """
 from __future__ import annotations
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 import csv
 import os
 from datetime import date, datetime, timezone

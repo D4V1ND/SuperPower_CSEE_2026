@@ -110,7 +110,7 @@ def chase(ctx: ToolContext, case: ChaseCase) -> dict:
         ctx.store.log("draft_pending", case.case_id, to=draft.to, subject=draft.subject, body=draft.body,
                       language=draft.language)
         return {"case_id": case.case_id, "action": "draft_pending", "to": draft.to, "subject": draft.subject,
-                "rejections": rejections}
+                "body": draft.body, "rejections": rejections}
     return {**send_draft(ctx, case, draft.to, draft.subject, draft.body, draft.language), "rejections": rejections}
 
 
@@ -230,6 +230,8 @@ def run_case(ctx_factory: Callable[[], ToolContext], case_id: str) -> dict:
 
 
 def main() -> None:
+    from dotenv import load_dotenv
+    load_dotenv()
     p = argparse.ArgumentParser(description="Run the supplier-chasing loop once.")
     p.add_argument("--limit", type=int, default=None, help="chase at most N cases")
     p.add_argument("--case", default=None, help="chase one case now, ignoring its schedule")
