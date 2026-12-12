@@ -334,6 +334,7 @@ export function enterDash() {
   g.kick?.(5);
 }
 export function leaveDash() { g?.kick?.(-4); }
+export function home() { if (focusKey) unfocus(); }
 document.getElementById("place-search").addEventListener("input", () => renderPlaces());
 
 // ---- draw -----------------------------------------------------------------------------------
