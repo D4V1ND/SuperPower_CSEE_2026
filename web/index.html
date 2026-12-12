@@ -6,7 +6,7 @@
   <title>Keep the Line Running</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&family=JetBrains+Mono:wght@400;500&display=swap">
   <link rel="stylesheet" href="style.css">
   <script type="importmap">
     { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
@@ -21,24 +21,26 @@
       <button data-tab="data" class="view" role="tab">Data</button>
     </nav>
     <div id="ticker" class="ticker" title="Latest agent activity"></div>
-    <div class="actions">
-      <button id="run" class="btn primary">Run cycle</button>
-    </div>
   </header>
 
   <main>
     <section class="board" aria-label="Case board">
-      <div id="attention" class="attention"></div>
       <div class="board-head">
-        <span id="board-title" class="board-title">Active cases</span>
+        <h1 id="board-title" class="board-title">Open cases</h1>
         <button id="filter" class="filter" hidden title="Clear supplier filter"></button>
+      </div>
+      <div class="actions">
+        <button id="run" class="btn primary">Run cycle</button>
         <span class="keys"><kbd>j</kbd><kbd>k</kbd> move <kbd>↵</kbd> open</span>
       </div>
-      <div class="cols" aria-hidden="true">
-        <span class="r">#</span><span>Trigger</span><span>Supplier</span><span>Part</span>
-        <span class="r">Run-out</span><span>Tries</span><span>Next action</span><span>State</span>
+      <div id="attention" class="attention"></div>
+      <div class="list">
+        <div class="cols" aria-hidden="true">
+          <span class="r">#</span><span>Trigger</span><span>Supplier</span><span>Part</span>
+          <span class="r">Run-out</span><span>Tries</span><span>Next action</span><span>State</span>
+        </div>
+        <div id="cases" class="cases" tabindex="0"></div>
       </div>
-      <div id="cases" class="cases" tabindex="0"></div>
     </section>
 
     <section class="side">
