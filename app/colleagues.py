@@ -355,7 +355,10 @@ def read_answers(con, mails: list[dict], root: Path, apply, now=None) -> list[di
         mid = cs.add_message(con, case_id=cid, direction="in", supplier_id=TAG + who["email"], status=STATUS,
                        subject=mail["subject"], body=mail.get("body") or "", channel_msg_id=mail["message_id"],
                        thread_id=f"CASE-{cid}", template="colleague_answer", now=now, commit=True)
-        key = next((k for k in reversed(keys) if f"({k})" in mail["subject"]), keys[-1])   # older asks have no (key)
+        tag = re.search(r"\(([^()]+)\)\s*\[CASE-", mail["subject"])
+        if tag and tag[1] not in keys:
+            continue   # answers an ask we never sent: another copy of the app sharing this mailbox and case numbers
+        key = tag[1] if tag else keys[-1]   # older asks have no (key)
         p = pending(con, case)
         if p and p["key"] == key:
             p = {**p, "items": _as_asked(con, cid, key, who["email"], p)}

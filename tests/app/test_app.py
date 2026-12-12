@@ -383,6 +383,9 @@ def test_people_are_asked_at_most_three_times_and_silence_never_approves_money(e
     p, sent = escalate("E-1", [accept, hold])
     assert p["round"] == 1 and "default" not in p and "2 points to decide" in sent.subject
     assert "   a) Accept 11.00 EUR" in sent.body and "for example: 1a, 2a" in sent.body
+    foreign = {**sent.__dict__, "subject": sent.subject.replace("(E-1)", "(P468)")}   # another app copy's ask, same case number
+    assert col.read_answers(con, [{"message_id": "<x>", "sender": foreign["to"], "subject": "Re: " + foreign["subject"],
+                                   "body": "1"}], root, apply) == [] and cs.get_case(con, cid)["state"] == "awaiting_human"
     assert answer(sent, "2a") == "2:answered" and cs.get_case(con, cid)["state"] == "awaiting_human"   # part of it
     assert answer(sent, "2b\n1b") == "1:hold, 2:already answered"   # the email's numbering holds after a partial reply
     assert cs.list_questions(con, cid)[0]["answer"] == "Yes" and cs.get_case(con, cid)["state"] == "reply_received"
