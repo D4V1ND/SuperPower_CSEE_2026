@@ -460,8 +460,15 @@ function globeUnavailable(why) {
   noGlobe = why;
   const empty = document.getElementById("plant-empty");
   empty.hidden = false;
-  empty.innerHTML = `<b>The globe needs WebGL</b><span>This browser could not start it (${esc(why)}). ` +
-    `Cases and data work from the sidebar. In Chrome, turn on hardware acceleration in Settings, System.</span>`;
+  empty.innerHTML = `<b>This window cannot draw the globe</b>` +
+    `<span>It has no graphics acceleration: it is a test browser, or Chrome's hardware acceleration is off ` +
+    `(Settings, System). Open <a href="${location.href}" target="_blank" rel="noopener">${esc(location.host)}</a> ` +
+    `in your everyday Chrome. Cases and data work here from the sidebar.</span>` +
+    `<button type="button" class="btn" id="globe-retry">Try again</button>`;
+  empty.querySelector("#globe-retry").addEventListener("click", () => {
+    noGlobe = null; empty.hidden = true; show();
+  });
+  console.info(`globe: ${why}`);
   showTab("cases");
 }
 
