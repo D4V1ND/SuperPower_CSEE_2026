@@ -18,6 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
+from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -32,6 +33,7 @@ from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
 
 ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")  # the agents (OpenAI SDK) and the mail transport read their keys from os.environ
 CLAIMS_DB = data_path("CLAIMS_DB", "data/served.sqlite")
 CASE_DB = data_path("CASE_DB", "data/cases.sqlite")
 SESSION_LOG = data_path("SESSION_LOG", "logs/sessions.jsonl")

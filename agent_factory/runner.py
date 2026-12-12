@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import sqlite3
 from data_factory.sync import data_path
 from collections import Counter
@@ -228,7 +229,7 @@ def run_cycle(tm=None, limit: int | None = None) -> dict:
 
 def main(argv=None) -> None:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
     p = argparse.ArgumentParser(description="Run the Supplier Chaser once.")
     p.add_argument("--limit", type=int, default=None, help="run at most N cases")
     p.add_argument("--case", default=None, help="run one case now, ignoring its schedule")
