@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel
 
-MODEL = os.environ.get("OPENAI_AGENT_MODEL", "gpt-5-mini")
+MODEL = os.environ.get("OPENAI_AGENT_MODEL", "gpt-5.6-terra")
 MAX_TURNS = int(os.environ.get("MAX_TURNS", 12))
 
 
