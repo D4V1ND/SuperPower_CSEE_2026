@@ -76,35 +76,93 @@ def pick(root: Path, part_id: str | None, owner: str | None) -> dict | None:
     return (buyer if owner != "head_of_procurement" else None) or head or buyer
 
 
-def ask_open_escalations(con, outbox, sender: str, root: Path, now=None, signoff: str = "Supplier Chaser (procurement agent)") -> list[str]:
-    """Email every open escalation that has not been sent to a colleague yet. Returns the escalation ids asked."""
-    asked = []
-    for e in con.execute("SELECT e.* FROM escalation e JOIN \"case\" c USING (case_id) WHERE e.status='open' "
-                         "AND c.state='awaiting_human'").fetchall():
-        if con.execute("SELECT 1 FROM message WHERE idempotency_key=?", (f"{e['escalation_id']}:ask",)).fetchone():
+DRAFT_OPTIONS = [{"key": "approve", "label": "Approve and send it as written"},
+                 {"key": "rewrite", "label": "Don't send it: write what to change and the agent rewrites it"}]
+PAUSE_OPTIONS = [{"key": "continue", "label": "Hand it back to the agent: write what it should do next"},
+                 {"key": "close", "label": "Close the case as solved"}]
+
+
+def pending(con, case: dict) -> dict | None:
+    """What a paused case waits on, as one thing to ask: key (stable while it waits), kind, title, text, options
+    (None: any words answer it) and owner. None when nothing waits, or a person took the case over in the app."""
+    if case["state"] != "awaiting_human":
+        return None
+    pa = case.get("pending_action") if isinstance(case.get("pending_action"), dict) else {}
+    e = con.execute("SELECT * FROM escalation WHERE escalation_id=? AND status='open'", (pa.get("escalation_id"),)).fetchone() \
+        if pa.get("escalation_id") else None
+    if e:
+        return {"key": e["escalation_id"], "kind": "escalation", "title": "Decision needed", "text": e["brief"],
+                "options": json.loads(e["options"] or "[]"), "recommended": e["recommended"], "owner": e["owner"], "row": e}
+    d = con.execute("SELECT * FROM message WHERE message_id=? AND status='draft'", (pa.get("draft_message_id"),)).fetchone() \
+        if pa.get("draft_message_id") else None
+    if d:
+        return {"key": d["message_id"], "kind": "draft", "title": "Approve an email", "options": DRAFT_OPTIONS,
+                "text": f"The agent wants to send this email:\n\n----\nSubject: {d['subject']}\n\n{d['body_text']}\n----"}
+    q = con.execute("SELECT * FROM open_question WHERE case_id=? AND status='open' ORDER BY asked_at, qid",
+                    (case["case_id"],)).fetchone()
+    if q:
+        return {"key": q["qid"], "kind": "question", "title": "Question", "text": f"The agent asks: {q['text']}", "options": None}
+    t = con.execute("SELECT seq, tool FROM audit_log WHERE case_id=? AND decision='transition' AND state_after='awaiting_human' "
+                    "ORDER BY seq DESC LIMIT 1", (case["case_id"],)).fetchone()
+    if not t or t["tool"] == "takeover":
+        return None
+    note = pa.get("escalation") or pa.get("reason") or "The agent stopped and needs a person to say what comes next."
+    return {"key": f"P{t['seq']}", "kind": "pause", "title": "Direction needed", "options": PAUSE_OPTIONS,
+            "text": f"The agent paused this case: {note}"}
+
+
+def asked(con, case: dict, root: Path) -> str | None:
+    """'Name, Role' of the colleague emailed about what the case waits on now."""
+    p = pending(con, case)
+    r = con.execute("SELECT supplier_id FROM message WHERE idempotency_key=?", (f"{p['key']}:ask",)).fetchone() if p else None
+    who = {c["email"]: c for c in contacts(root)}.get(r[0][len(TAG):]) if r else None
+    return f"{who['name']}, {who['role']}" if who else None
+
+
+def _about(case: dict, claims) -> str:
+    """One line on which order this is: order, Part, Supplier, need date."""
+    part = sup = None
+    if claims is not None:
+        part = next(iter(claims.execute("SELECT name FROM part WHERE part_id=?", (case.get("part_id"),)).fetchall()), [None])[0]
+        sup = next(iter(claims.execute("SELECT name FROM supplier WHERE supplier_id=?", (case.get("supplier_id"),)).fetchall()), [None])[0]
+    bits = [f"Order {case['order_number']}/{case['line_number']}" if case.get("order_number") else case["case_id"],
+            part or case.get("part_id"), f"Supplier {sup or case.get('supplier_id')}",
+            f"needed by {case['need_date']}" if case.get("need_date") else None]
+    return " · ".join(b for b in bits if b)
+
+
+def ask_open(con, outbox, sender: str, root: Path, claims=None, now=None,
+             signoff: str = "Supplier Chaser (procurement agent)") -> list[str]:
+    """Email what every paused case waits on (a decision, a draft to approve, a question, a pause) to the right
+    colleague, once per item. Returns the keys asked."""
+    out = []
+    for row in con.execute('SELECT * FROM "case" WHERE state=\'awaiting_human\'').fetchall():
+        case = cs.case_dict(row)
+        p = pending(con, case)
+        if not p or con.execute("SELECT 1 FROM message WHERE idempotency_key=?", (f"{p['key']}:ask",)).fetchone():
             continue
-        case = cs.get_case(con, e["case_id"])
-        who = pick(root, case.get("part_id"), e["owner"])
+        who = pick(root, case.get("part_id"), p.get("owner"))
         if not who:
             continue
-        opts = json.loads(e["options"] or "[]")
-        ref = f"Order {case.get('order_number')}/{case.get('line_number')}" if case.get("order_number") else case["case_id"]
-        subject = with_case_token(f"Decision needed: {ref}", case["case_id"])
-        body = (f"Hello {re.sub(r'^(Dr|Prof)\.\s*', '', who['name']).split()[0]},\n\n"
-                f"{e['brief']}\n\nOptions:\n"
-                + "\n".join(f"{i}. {o['label']}{' (recommended)' if o['key'] == e['recommended'] else ''}: {o.get('consequence') or ''}"
-                            for i, o in enumerate(opts, 1))
-                + "\n\nPlease reply with the number of your choice, for example: 1. You can add a comment.\n\n"
-                  f"Thank you,\n{signoff}")
+        cid, ref = case["case_id"], _about(case, claims).split(" · ")[0]
+        subject = with_case_token(f"{p['title']}: {ref} ({p['key']})", cid)
+        if p["options"]:
+            how = ("Options:\n" + "\n".join(f"{i}. {o['label']}{' (recommended)' if o['key'] == p.get('recommended') else ''}"
+                                             f"{': ' + o['consequence'] if o.get('consequence') else ''}" for i, o in enumerate(p["options"], 1))
+                   + "\n\nPlease reply with the number of your choice, for example: 1. Add a comment after it if you like.")
+        else:
+            how = "Please reply with your answer. The agent continues with it."
+        body = (f"Hello {re.sub(r'^(Dr|Prof)\.\s*', '', who['name']).split()[0]},\n\n{_about(case, claims)}\n\n{p['text']}\n\n{how}"
+                f"\n\nThank you,\n{signoff}")
         mid = outbox.send(OutboundMail(sender=sender, to=who["email"], subject=subject, body=body,
-                                       thread_id=f"CASE-{case['case_id']}", headers={"X-Case-Id": case["case_id"]}))
-        cs.add_message(con, case_id=case["case_id"], direction="out", supplier_id=TAG + who["email"], status=STATUS,
-                       subject=subject, body=body, channel_msg_id=mid, thread_id=f"CASE-{case['case_id']}",
-                       template="colleague_ask", idempotency_key=f"{e['escalation_id']}:ask", now=now)
-        cs.audit_write(con, actor="system:colleagues", case_id=case["case_id"], tool="ask_colleague", decision="sent",
-                       output={"to": who["email"], "role": who["role"], "escalation_id": e["escalation_id"]}, now=now)
-        asked.append(e["escalation_id"])
-    return asked
+                                       thread_id=f"CASE-{cid}", headers={"X-Case-Id": cid}))
+        cs.add_message(con, case_id=cid, direction="out", supplier_id=TAG + who["email"], status=STATUS, subject=subject,
+                       body=body, channel_msg_id=mid, thread_id=f"CASE-{cid}", template="colleague_ask",
+                       idempotency_key=f"{p['key']}:ask", now=now)
+        cs.audit_write(con, actor="system:colleagues", case_id=cid, tool="ask_colleague", decision="sent",
+                       output={"to": who["email"], "role": who["role"], "kind": p["kind"], "key": p["key"]}, now=now)
+        out.append(p["key"])
+    return out
 
 
 def own_words(body: str) -> str:
@@ -123,9 +181,10 @@ def choice(text: str, options: list[dict]) -> str | None:
     return hits[0] if len(hits) == 1 else None
 
 
-def read_answers(con, mails: list[dict], root: Path, decide, now=None) -> list[dict]:
-    """Store each colleague's reply on its case and apply the option it picks. `mails` are the inbox's unmatched
-    mails (message_id, sender, subject, body); `decide(con, case, escalation, option, who)` applies a choice."""
+def read_answers(con, mails: list[dict], root: Path, apply, now=None) -> list[dict]:
+    """Store each colleague's reply on its case and act on it when it answers what the case waits on now. `mails` are
+    the inbox's unmatched mails (message_id, sender, subject, body); `apply(con, case, item, text, who)` acts and
+    returns what it did, or None when the reply is unclear (it then waits for a person in the app)."""
     people = {c["email"]: c for c in contacts(root)}
     done = []
     for mail in mails:
@@ -139,18 +198,19 @@ def read_answers(con, mails: list[dict], root: Path, decide, now=None) -> list[d
             case = cs.get_case(con, cid)
         except cs.NotFound:
             continue
-        if not con.execute("SELECT 1 FROM message WHERE case_id=? AND supplier_id=?", (cid, TAG + who["email"])).fetchone():
+        keys = [r[0][:-4] for r in con.execute("SELECT idempotency_key FROM message WHERE case_id=? AND supplier_id=? "
+                                               "AND template='colleague_ask' ORDER BY at", (cid, TAG + who["email"]))]
+        if not keys:
             continue   # we never asked this person about this case
         cs.add_message(con, case_id=cid, direction="in", supplier_id=TAG + who["email"], status=STATUS,
                        subject=mail["subject"], body=mail.get("body") or "", channel_msg_id=mail["message_id"],
                        thread_id=f"CASE-{cid}", template="colleague_answer", now=now, commit=True)
-        eid = (case.get("pending_action") or {}).get("escalation_id")
-        e = con.execute("SELECT * FROM escalation WHERE escalation_id=? AND status='open'", (eid,)).fetchone() if eid else None
-        key = choice(own_words(mail.get("body") or ""), json.loads(e["options"] or "[]")) if e else None
+        key = next((k for k in reversed(keys) if f"({k})" in mail["subject"]), keys[-1])   # older asks have no (key)
+        p = pending(con, case)
+        did = apply(con, case, p, own_words(mail.get("body") or ""), f"{who['name']} ({who['role']}) by email") \
+            if p and p["key"] == key else None
         cs.audit_write(con, actor=f"human:{who['name']}", case_id=cid, tool="colleague_answer",
-                       decision=key or "no_clear_option", input={"from": who["email"], "role": who["role"]}, now=now)
-        if e and key and case["state"] == "awaiting_human":
-            opt = next(o for o in json.loads(e["options"]) if o["key"] == key)
-            decide(con, case, e, opt, f"{who['name']} ({who['role']}) by email")
-        done.append({"case_id": cid, "from": who["name"], "option": key})
+                       decision=did or ("no_clear_answer" if p and p["key"] == key else "stale"),
+                       input={"from": who["email"], "role": who["role"], "key": key}, now=now)
+        done.append({"case_id": cid, "from": who["name"], "key": key, "did": did})
     return done
