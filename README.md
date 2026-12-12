@@ -143,6 +143,8 @@ The Acme data lives in `data/` and is git-ignored. Lio's rules: use it only for 
 - [OpenAI Agents SDK](https://github.com/openai/openai-agents-python): agent loop, tools, typed outputs
 - [FastAPI](https://fastapi.tiangolo.com/): backend
 
+Globe icons: plane and truck from [Font Awesome Free](https://fontawesome.com) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)); cargo ship by Delapouite from [game-icons.net](https://game-icons.net) ([CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)).
+
 ## Business model
 
 Who pays: the head of procurement, out of the cost of line stops and expediting. A pilot charges per active supplier per month. The pitch number is shortages prevented and buyer hours saved per month. Every manufacturer that buys parts has the same chasing problem, so the product sells beyond Acme without changes: it reads whatever orders, documents and emails the next customer has.

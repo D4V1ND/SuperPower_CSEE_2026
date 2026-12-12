@@ -155,3 +155,15 @@ def test_a_supplier_the_claims_know_only_by_id_gets_the_name_from_its_profile(en
     con.execute("create table supplier (supplier_id, name, country, email, language, src_file, src_row, src_time)")
     con.execute("insert into supplier values ('S-1', null, null, null, null, 'x.csv', 2, '2026-01-01')")
     assert m.suppliers(con)["S-1"]["name"] == "Alpha GmbH"          # from suppliers/S-1/profile.csv
+
+
+def test_inbox_lists_what_waits_for_the_human_and_what_the_agent_did(env):
+    c, b, m = env
+    r = c.get("/api/inbox")
+    assert r.status_code == 200
+    body = r.json()
+    need = next(n for n in body["needs"] if n["case_id"] == b["stopper"])
+    assert need["kind"] == "approval" and need["draft"]["subject"] == "PO-100 confirmation"
+    assert need["supplier_name"] and need["line_stopper"] is not None
+    assert all("ts" in u and u["kind"] in ("action", "say") for u in body["updates"])
+    assert body["updates"], "the fixture's transitions are in the audit log"

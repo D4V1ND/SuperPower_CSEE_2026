@@ -19,7 +19,7 @@ const VIEWS = {
 };
 
 const ui = { cases: null, error: null, view: "active", selected: null, cursor: null, supplier: null,
-  meta: { today: null, hints: [], max_attempts: null }, justSent: false, fresh: false, tab: "places" };
+  meta: { today: null, hints: [], max_attempts: null }, justSent: false, fresh: false, tab: "overview" };
 
 export async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
@@ -85,9 +85,6 @@ function renderAttention() {
   const n = Object.fromEntries(Object.entries(VIEWS).map(([k, v]) => [k, all.filter(v.test).length]));
   const tile = (k, sub, tone = "") => `<button class="tile ${tone} ${ui.view === k ? "on" : ""} ${n[k] ? "" : "zero"}" data-view="${k}" title="${VIEWS[k].title}">
       <span class="n">${ui.cases ? n[k] : "–"}</span><span class="l">${VIEWS[k].title}</span><span class="ls">${VIEWS[k].short}</span><span class="s">${sub}</span></button>`;
-  const badge = $("#cases-n");
-  badge.textContent = ui.cases ? n.drafts + n.human || "" : "";
-  badge.hidden = !badge.textContent;
   $("#attention").innerHTML =
     tile("drafts", "Waiting for your OK to send", n.drafts ? "accent" : "") +
     tile("human", "Questions and escalations", n.human ? "warn" : "") +
@@ -170,13 +167,13 @@ function moveCursor(step) {
 
 document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest("input, textarea, select")) return;
-  const listing = drawerOpen() && ui.tab === "cases";
+  const listing = dashOpen() && ui.tab === "cases";
   if (listing && (e.key === "j" || e.key === "ArrowDown")) { e.preventDefault(); moveCursor(1); }
   else if (listing && (e.key === "k" || e.key === "ArrowUp")) { e.preventDefault(); moveCursor(-1); }
   else if (listing && e.key === "Enter" && ui.cursor && !e.target.closest("button, a")) { e.preventDefault(); openCase(ui.cursor); }
   else if (e.key === "Escape" && !e.defaultPrevented) {   // plant.js takes Esc first when a location is zoomed in
     if (ui.supplier && listing) { ui.supplier = null; renderBoard(); }
-    else if (drawerOpen()) setDrawer(false);
+    else if (dashOpen()) setDash(false);
   }
 });
 
@@ -407,37 +404,131 @@ $("#run").addEventListener("click", (e) => busy(e.target, async () => {
   await refresh();
 }));
 
-// ---- sidebar -------------------------------------------------------------
-// The globe is the page. The sidebar opens over its left edge and holds three sections: Locations, Cases, Data.
-// A case or the data check opens the sidebar wide, because they are long.
-const drawer = $("#drawer");
-const drawerOpen = () => drawer.classList.contains("open");
-export function setDrawer(open) {
-  drawer.classList.toggle("open", open);
-  drawer.inert = !open;
+// ---- dashboard -----------------------------------------------------------
+// The globe is the home screen. The button at top left swaps it for a fullscreen dashboard: the globe spins and falls
+// back while the dashboard fades in, and the same move runs in reverse. Locations, Cases and Data sit in the sidebar on
+// the left; Overview is where the agent says what it needs from the person and what it has done.
+const dash = $("#dash"), seg = $("#seg");
+export const dashOpen = () => document.body.classList.contains("dashing");
+
+export function setDash(open) {
+  if (open === dashOpen()) return;
+  document.body.classList.toggle("dashing", open);
+  dash.inert = !open;
   $("#menu").setAttribute("aria-expanded", String(open));
-  $("#menu").setAttribute("aria-label", open ? "Close sidebar" : "Open sidebar");
-  document.body.classList.toggle("drawer-open", open);
+  $("#menu").setAttribute("aria-label", open ? "Close dashboard" : "Open dashboard");
+  plant().then((m) => (open ? m.enterDash() : m.leaveDash())).catch(() => {});
 }
 export function showTab(name) {
   ui.tab = name;
   const section = name === "detail" ? "cases" : name;
-  document.querySelectorAll(".view").forEach((t) => t.classList.toggle("active", t.dataset.tab === section));
-  for (const p of ["places", "cases-pane", "detail", "data"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
-  drawer.classList.toggle("wide", name === "detail" || name === "data");
-  drawer.classList.toggle("mid", name === "cases");
+  const tabs = [...document.querySelectorAll(".view")];
+  tabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === section));
+  for (const p of ["overview", "places", "cases-pane", "detail", "data"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
   if (name === "data") loadData();
-  setDrawer(true);
+  setDash(true);
 }
-$("#menu").addEventListener("click", () => setDrawer(!drawerOpen()));
-$("#drawer-close").addEventListener("click", () => setDrawer(false));
+$("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab === "detail" && !ui.selected ? "overview" : ui.tab)));
+$("#dash-close").addEventListener("click", () => setDash(false));
+$("#needs-pill").addEventListener("click", () => showTab("overview"));
 document.querySelectorAll(".view").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
-setDrawer(false);
+
+// ---- inbox: what the agent needs from the person, and what it did --------
+let inbox = { needs: [], updates: [] };
+const KIND = {
+  approval: { title: "Confirm before it is sent", tone: "accent" },
+  decision: { title: "Your decision is needed", tone: "high" },
+  question: { title: "Your answer is needed", tone: "warn" },
+  escalation: { title: "Your decision is needed", tone: "high" },
+};
+async function loadInbox() {
+  try { inbox = await api("/api/inbox"); } catch { return; }
+  renderInbox();
+}
+const orderRef = (n) => n.order_number ? `Order ${esc(n.order_number)}${n.line_number ? `/${esc(n.line_number)}` : ""}` : "";
+const clamp = (t, n = 420) => { t = String(t ?? "").trim(); return t.length > n ? t.slice(0, n).trimEnd() + "…" : t; };
+
+function needCard(n) {
+  const kind = n.kind === "approval" && !n.draft ? "decision" : n.kind;
+  const k = KIND[kind] || KIND.escalation, e = n.escalation;
+  const d = daysTo(n.run_out_day);
+  const facts = [orderRef(n), n.line_stopper ? `<span class="risk-high">Line Stopper</span>` : "",
+    n.run_out_day ? `Run-out ${fmtDate(n.run_out_day)}${d != null ? ` (${d} d)` : ""}` : ""].filter(Boolean).join(" · ");
+  let body = "", foot = "";
+  if (kind === "approval") {
+    body = `<div class="draft"><b>${esc(n.draft.subject || "(no subject)")}</b><p>${esc(clamp(splitBody(n.draft.body).english || splitBody(n.draft.body).native))}</p></div>`;
+    foot = `<button class="btn primary" data-do="approve">Approve and send</button>`;
+  } else if (kind === "question") {
+    body = (n.questions || []).map((q) => `<form class="question" data-qid="${esc(q.qid)}"><label>${esc(q.text)}</label>
+      <div class="qrow"><input name="answer" placeholder="Your answer" autocomplete="off"><button class="btn primary">Send answer</button></div></form>`).join("")
+      || `<p class="dnote">The agent is waiting on you. Open the case to see why.</p>`;
+  } else {
+    body = `${e?.brief ? `<p class="brief">${esc(clamp(e.brief, 520))}</p>` : ""}
+      ${(e?.options || []).map((o) => `<div class="opt ${o.key === e.recommended ? "rec" : ""}"><b>${esc(o.label)}</b>${o.key === e.recommended ? `<span class="tagr">Agent recommends</span>` : ""}<span>${esc(o.consequence)}</span></div>`).join("")}
+      ${e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
+    foot = `<button class="btn" data-do="takeover">Take over</button>`;
+  }
+  return `<article class="need ${k.tone}" data-case="${esc(n.case_id)}">
+    <header><span class="kind">${k.title}</span><span class="when">${n.since ? ago(n.since) : ""}</span></header>
+    <h3>${esc(n.supplier_name || n.supplier_id)}<span class="sep">/</span><span class="part">${esc(n.part_name || "")}</span></h3>
+    ${facts ? `<div class="nfacts">${facts}</div>` : ""}${body}
+    <footer>${foot}<button class="btn ghost" data-do="open">Open case</button></footer></article>`;
+}
+
+function updateLine(u) {
+  const who = String(u.actor || "").startsWith("agent") ? "Agent" : String(u.actor || "").split(":")[0] === "system" ? "System" : "You";
+  const what = [u.supplier_name, u.part_name].filter(Boolean).join(" / ");
+  if (u.kind === "say") return `<li class="say" ${u.case_id ? `data-case="${esc(u.case_id)}"` : ""}><time>${ago(u.ts)}</time><div><b>Agent</b>${what ? `<small>${esc(what)}</small>` : ""}<p>${esc(clamp(u.text, 220))}</p></div></li>`;
+  const act = sentence(u.tool || u.decision || "update");
+  const to = u.state_after ? ` → ${esc(STATE[u.state_after] || label(u.state_after))}` : "";
+  return `<li class="act ${u.error ? "bad" : ""}" ${u.case_id ? `data-case="${esc(u.case_id)}"` : ""}><time>${ago(u.ts)}</time>
+    <div><b>${esc(act)}</b><small>${esc(who)}${what ? ` · ${esc(what)}` : u.case_id ? ` · ${esc(u.case_id)}` : ""}${to}</small>${u.error ? `<p class="err">${esc(u.error)}</p>` : ""}</div></li>`;
+}
+
+function renderInbox() {
+  const n = inbox.needs.length;
+  const typing = [...document.querySelectorAll("#needs input")].some((i) => i.value || i === document.activeElement);   // never wipe an answer being typed
+  if (!typing) $("#needs").innerHTML = n ? inbox.needs.map(needCard).join("")
+    : `<div class="all-clear"><b>Nothing is waiting for you</b><span>When the agent needs a confirmation, an answer or a decision, it appears here first.</span></div>`;
+  $("#needs-sub").textContent = n ? `${n} ${n === 1 ? "case" : "cases"} paused until you respond. Line Stoppers come first.` : "";
+  const badge = $("#needs-n");
+  badge.textContent = n || ""; badge.hidden = !n;
+  const pill = $("#needs-pill");
+  pill.hidden = !n;
+  pill.textContent = `${n} need${n === 1 ? "s" : ""} you`;
+  $("#feed").innerHTML = inbox.updates.length ? inbox.updates.map(updateLine).join("")
+    : `<li class="empty-feed">No agent activity yet. Run a cycle to start.</li>`;
+  $("#agent-state").textContent = inbox.updates[0] ? `Last action ${ago(inbox.updates[0].ts)}` : "Idle";
+}
+
+$("#needs").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-do]");
+  if (!b) return;
+  const id = b.closest(".need").dataset.case, act = b.dataset.do;
+  if (act === "open") return openCase(id);
+  const ok = await busy(b, async () => {
+    await api(`/api/cases/${encodeURIComponent(id)}/${act}`, { method: "POST", body: "{}" });
+    toast(act === "approve" ? "Sent to the Supplier" : "You own this case now");
+  });
+  if (ok) await refresh();
+});
+$("#needs").addEventListener("submit", async (e) => {
+  const f = e.target.closest("form.question");
+  if (!f) return;
+  e.preventDefault();
+  const answer = f.answer.value.trim();
+  if (!answer) return f.answer.focus();
+  const id = f.closest(".need").dataset.case;
+  const ok = await busy(f.querySelector("button"), () => api(`/api/cases/${encodeURIComponent(id)}/questions/${encodeURIComponent(f.dataset.qid)}`,
+    { method: "POST", body: JSON.stringify({ answer }) }));
+  if (ok) { toast("Answer saved. Run the agent to act on it."); await refresh(); }
+});
+$("#feed").addEventListener("click", (e) => { const li = e.target.closest("[data-case]"); if (li) openCase(li.dataset.case); });
 
 const plant = () => import("./plant.js");
 
 async function refresh() {
-  await Promise.all([loadCases(), loadEvents().catch(() => {})]);
+  await Promise.all([loadCases(), loadEvents().catch(() => {}), loadInbox()]);
   plant().then((m) => m.show()).catch((e) => toast(`Globe: ${e.message}`, true));
 }
 
@@ -445,4 +536,4 @@ api("/api/meta").then((m) => {
   ui.meta = m;
   if (m.customer) { $("#customer").textContent = sentence(m.customer); $("#customer").hidden = false; }
 }).catch(() => {}).then(refresh);
-setInterval(() => loadEvents().catch(() => {}), 8000);
+setInterval(() => { loadEvents().catch(() => {}); loadInbox(); }, 8000);
