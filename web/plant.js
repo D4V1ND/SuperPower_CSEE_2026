@@ -423,11 +423,11 @@ function draw() {
   }
 
   layer.add(points(Object.values(ports).map((p) => ({ pos: p.pos, color: p.color })), 6));
-  const badges = points(ships.map((p) => ({ pos: p.pos, color: "#ffffff" })), 21, badgeTex);
+  const badges = points(ships.map((p) => ({ pos: p.pos, color: "#ffffff" })), 32, badgeTex);
   badges.renderOrder = 2; layer.add(badges);
   for (const mode of new Set(ships.map((p) => p.data.mode))) {  // plane, ship or truck per Shipment
     const glyphs = points(ships.filter((p) => p.data.mode === mode).map((p) => ({ pos: p.pos, color: p.color })),
-      MODE_ICON[mode] ? 11 : 6, MODE_ICON[mode] ?? disc);
+      MODE_ICON[mode] ? 17 : 8, MODE_ICON[mode] ?? disc);
     glyphs.renderOrder = 3; layer.add(glyphs);
   }
   layer.add(points(Object.values(sp).map((p) => ({ pos: p.pos, color: p.color })), 11));
