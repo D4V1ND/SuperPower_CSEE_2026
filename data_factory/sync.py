@@ -1,7 +1,7 @@
 """Mirror the Lio customer portal into data/portal/.
 
-    python sync.py            sync once
-    python sync.py --every 5  sync every 5 minutes
+    python -m data_factory.sync            sync once
+    python -m data_factory.sync --every 5  sync every 5 minutes
 
 Token: LIO_TOKEN=<team token from portal Settings> in .env (repo root) or in the environment.
 Before a file is replaced or removed, its old copy goes to data/portal-history/<sync time>/<path>.
@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 BASE = "https://start-hack-portal-cxh3crbdaef2f8gt.westeurope-01.azurewebsites.net"
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 
 

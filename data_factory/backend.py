@@ -10,9 +10,7 @@ import threading
 import traceback
 from contextlib import closing
 
-import pipeline
-import radar
-import sync
+from data_factory import pipeline, radar, sync
 
 DATA = pipeline.DATA
 LOCK = threading.Lock()  # one writer at a time: a run, or a person's answer

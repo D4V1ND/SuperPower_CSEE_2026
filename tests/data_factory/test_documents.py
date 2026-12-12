@@ -1,4 +1,4 @@
-"""python test_documents.py (or pytest): a made-up third Customer with PDFs, through pipeline.build and radar.radar
+"""pytest tests/data_factory/test_documents.py: a made-up third Customer with PDFs, through pipeline.build and radar.radar
 with a fake AI, then the toolkit's state tools on the claims.sqlite it built."""
 import io
 import json
@@ -9,10 +9,8 @@ from pathlib import Path
 
 import pypdf
 
-import documents
-import pipeline
-import radar
-from test_pipeline import field, no_ai, recipe, write
+from data_factory import documents, pipeline, radar
+from tests.data_factory.test_pipeline import field, no_ai, recipe, write
 
 
 def pdf(pages):

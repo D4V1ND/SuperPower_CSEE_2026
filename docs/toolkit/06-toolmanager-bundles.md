@@ -1,6 +1,6 @@
 # 06 ToolManager and bundles (round 2)
 
-Builds on `TOOLKIT.md` sections 9-11 and docs 01-05, 07. Vocabulary follows `CONTEXT.md`.
+Builds on `docs/toolkit/README.md` sections 9-11 and docs 01-05, 07. Vocabulary follows `CONTEXT.md`.
 Status: `[draft]`. The ToolManager is deterministic code, no LLM.
 ## 1. Role and ownership
 
@@ -224,7 +224,7 @@ Every name used above, checked against the specs. Layer in brackets.
 | 04 memory | case_get, case_update, case_add_question, case_attach_candidates, case_set_candidate, schedule_followup, cancel_followup, audit_note, get_case_history (earlier cases; used in `confirmation_chase`) |
 
 Result: every name resolves. Note:
-1. `case_store`, `audit_log` (TOOLKIT.md) are not tools: `audit_log` is manager-written, only `audit_note` is agent-facing.
+1. `case_store`, `audit_log` (docs/toolkit/README.md) are not tools: `audit_log` is manager-written, only `audit_note` is agent-facing.
 
 ## 8. Test plan
 

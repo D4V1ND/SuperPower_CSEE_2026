@@ -1,6 +1,6 @@
 """Shortage Radar: the Run-out Day of every Part, from the Claims in data/claims.sqlite (run pipeline.py first).
 
-    python radar.py
+    python -m data_factory.radar
 
 Plain code, the same for every Customer. When sources disagree the newest Claim wins, on a tie the most cautious
 (ADR 0002). A Part in the Bill of Materials that is never ordered or received is checked as a possible Built-in Part:
@@ -16,7 +16,7 @@ from itertools import islice
 
 from pydantic import BaseModel
 
-import pipeline
+from data_factory import pipeline
 
 WORKDAYS = 5  # ponytail: Mon-Fri production, no holidays; read both from the Production Plan once one states them
 HORIZON = 180  # production days to look ahead

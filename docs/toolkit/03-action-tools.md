@@ -1,6 +1,6 @@
 # 03 Action tools and their policy
 
-Scope: `send_email`, `reply_email`, `draft_email`, `send_rfq`, `escalate_to_human`. Case-memory writes (`case_close`, `case_set_candidate`, ...) are owned by doc 04, not here. Builds on TOOLKIT.md sections 5, 7, 9. Vocabulary per CONTEXT.md.
+Scope: `send_email`, `reply_email`, `draft_email`, `send_rfq`, `escalate_to_human`. Case-memory writes (`case_close`, `case_set_candidate`, ...) are owned by doc 04, not here. Builds on docs/toolkit/README.md sections 5, 7, 9. Vocabulary per CONTEXT.md.
 
 ## 1. Shared types
 
