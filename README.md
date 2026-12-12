@@ -99,6 +99,8 @@ Every fact the agent states must point to an `Evidence` record. That is what the
 
 Turns every source into the generic records above, so agents never see raw CSVs, PDFs or emails.
 
+As built so far (sync, Recipes, Claims, Shortage Radar): see [docs/architecture.md](docs/architecture.md).
+
 - **Sources.** The portal API (`/api/v1/files`, `/api/v1/archive.zip`), CSV exports (two order formats), XLSX trackers, PDFs and scans, inbound email.
 - **Loader contract.** Each loader has two steps: `fetch()` gets raw bytes, `parse()` returns records. Loaders are registered in one explicit list and run in order; a later loader may read an earlier one's output.
 - **Extraction.** Text-based files are parsed in code. PDFs, scans and foreign-language documents go through an OpenAI vision/structured-output call that returns the target record type, with the source path kept as evidence.
