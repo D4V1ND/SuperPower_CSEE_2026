@@ -57,11 +57,9 @@ const afterRun = (r) => {   // what a finished agent run means for the person
   return { title: "Agent finished", body: text, tone: r.state === "awaiting_human" ? "accent" : "ok" };
 };
 
-function toast(text, err = false) {
-  const t = $("#toast");
-  t.textContent = text; t.className = "toast" + (err ? " err" : ""); t.hidden = false;
-  clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), err ? 6000 : 3200);
-}
+// every message to the person is a notification at the top right: results, confirmations and errors alike
+const toast = (text, err = false) => notify({ title: text, tone: err ? "err" : "ok", ms: err ? 9000 : 5000 });
+const DONE = { takeover: "Case taken over", close: "Case closed", approve: "Sent to the supplier" };
 
 export const fmtDate = (iso) => iso ? new Date(String(iso).length === 10 ? iso + "T12:00:00" : iso)
   .toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "–";
@@ -103,8 +101,17 @@ function nextAction(c) {
 }
 
 // ---- board ---------------------------------------------------------------
+let seenCases = null;
+function announceNewCases(list) {   // a case that was not there on the last look: detection or the agent opened it
+  if (seenCases) {
+    const fresh = list.filter((c) => !seenCases.has(c.case_id));
+    for (const c of fresh.slice(0, 2)) notify({ title: "New case opened", body: [c.supplier_name, c.part_name].filter(Boolean).join(" / "), caseId: c.case_id });
+    if (fresh.length > 2) notify({ title: `${fresh.length - 2} more cases opened` });
+  }
+  seenCases = new Set(list.map((c) => c.case_id));
+}
 async function loadCases() {
-  try { ui.cases = await api("/api/cases"); ui.error = null; } catch (e) { ui.error = e.message; }
+  try { ui.cases = await api("/api/cases"); ui.error = null; announceNewCases(ui.cases); } catch (e) { ui.error = e.message; }
   renderAttention();
   renderBoard();
 }
@@ -366,7 +373,7 @@ $("#detail").addEventListener("submit", async (e) => {
   if (!answer) return f.answer.focus();
   const ok = await busy(f.querySelector("button"), () => api(`/api/cases/${encodeURIComponent(ui.selected)}/questions/${encodeURIComponent(f.dataset.qid)}`,
     { method: "POST", body: JSON.stringify({ answer }) }));
-  if (ok) { toast("Answer saved. Run the agent to act on it."); await refresh(); openCase(ui.selected); }
+  if (ok) { notify({ title: "Answer saved", body: `${caseName(ui.selected)}: run the agent to act on it.`, caseId: ui.selected }); await refresh(); openCase(ui.selected); }
 });
 
 $("#detail").addEventListener("click", async (e) => {
@@ -380,7 +387,7 @@ $("#detail").addEventListener("click", async (e) => {
   const ok = await busy(b, async () => {
     const r = await api(`/api/cases/${id}/${act}`, { method: "POST", body: "{}" });
     if (act === "run") notify({ ...afterRun(r), body: `${caseName(ui.selected)}: ${afterRun(r).body}`, caseId: ui.selected });
-    else toast({ takeover: "You own this case now", close: "Case closed", approve: "Sent to the Supplier" }[act]);
+    else notify({ title: DONE[act], body: caseName(ui.selected), caseId: ui.selected });
   });
   if (ok && act === "approve") ui.justSent = true;
   await refresh();
@@ -556,7 +563,7 @@ $("#needs").addEventListener("click", async (e) => {
   if (act === "open") return openCase(id);
   const ok = await busy(b, async () => {
     await api(`/api/cases/${encodeURIComponent(id)}/${act}`, { method: "POST", body: "{}" });
-    toast(act === "approve" ? "Sent to the Supplier" : "You own this case now");
+    notify({ title: DONE[act], body: caseName(id), caseId: id });
   });
   if (ok) await refresh();
 });
@@ -569,7 +576,7 @@ $("#needs").addEventListener("submit", async (e) => {
   const id = f.closest(".need").dataset.case;
   const ok = await busy(f.querySelector("button"), () => api(`/api/cases/${encodeURIComponent(id)}/questions/${encodeURIComponent(f.dataset.qid)}`,
     { method: "POST", body: JSON.stringify({ answer }) }));
-  if (ok) { toast("Answer saved. Run the agent to act on it."); await refresh(); }
+  if (ok) { notify({ title: "Answer saved", body: `${caseName(id)}: run the agent to act on it.`, caseId: id }); await refresh(); }
 });
 $("#feed").addEventListener("click", (e) => { const li = e.target.closest("[data-case]"); if (li) openCase(li.dataset.case); });
 
@@ -584,4 +591,4 @@ api("/api/meta").then((m) => {
   ui.meta = m;
   if (m.customer) { $("#customer").textContent = sentence(m.customer); $("#customer").hidden = false; }
 }).catch(() => {}).then(refresh);
-setInterval(() => { loadEvents().catch(() => {}); loadInbox(); }, 8000);
+setInterval(() => { loadEvents().catch(() => {}); loadInbox(); api("/api/cases").then(announceNewCases).catch(() => {}); }, 8000);
