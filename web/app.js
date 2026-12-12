@@ -43,8 +43,25 @@ export function notify({ title, body = "", tone = "ok", caseId = null, ms = 7000
   n.addEventListener("pointerleave", arm);
   n.addEventListener("click", (e) => { if (e.target.closest(".n-x")) return close(); close(); if (caseId) openCase(caseId); });
   box.prepend(n);
-  while (box.children.length > 3) box.lastElementChild.remove();
+  while (box.children.length > 3) { const old = [...box.children].reverse().find((x) => !x.classList.contains("ask")); if (!old) break; old.remove(); }   // never drop an open question
   arm();
+}
+// A question the person must answer, shown as a notification with buttons instead of a browser dialog. Resolves true or false.
+function confirmNote({ title, body = "", yes = "Confirm", no = "Cancel" }) {
+  return new Promise((resolve) => {
+    const n = document.createElement("div");
+    n.className = "note ask accent"; n.setAttribute("role", "alertdialog"); n.setAttribute("aria-label", title);
+    n.innerHTML = `<span class="n-ic" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M9 5.5v4.2M9 12.2v.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
+      <div class="n-body"><div class="n-top"><b>${esc(title)}</b></div>${body ? `<div class="n-sub">${esc(body)}</div>` : ""}
+        <div class="n-btns"><button class="btn" data-no>${esc(no)}</button><button class="btn primary" data-yes>${esc(yes)}</button></div></div>`;
+    const done = (v) => { document.removeEventListener("keydown", key, true); n.classList.add("out"); setTimeout(() => n.remove(), 240); resolve(v); };
+    const key = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); } };
+    n.querySelector("[data-yes]").addEventListener("click", () => done(true));
+    n.querySelector("[data-no]").addEventListener("click", () => done(false));
+    document.addEventListener("keydown", key, true);
+    $("#notes").prepend(n);
+    n.querySelector("[data-yes]").focus({ preventScroll: true });
+  });
 }
 const caseName = (id) => { const c = (ui.cases || []).find((x) => x.case_id === id); return c ? [c.supplier_name, c.part_name].filter(Boolean).join(" / ") : id; };
 const afterRun = (r) => {   // what a finished agent run means for the person
@@ -382,7 +399,7 @@ $("#detail").addEventListener("click", async (e) => {
   const b = e.target.closest("[data-act]");
   if (!b) return;
   const act = b.dataset.act;
-  if (act === "close" && !confirm("Close this case? The agent stops chasing it.")) return;
+  if (act === "close" && !(await confirmNote({ title: "Close this case?", body: `${caseName(ui.selected)}. The agent stops chasing it.`, yes: "Close case" }))) return;
   const id = encodeURIComponent(ui.selected);
   const ok = await busy(b, async () => {
     const r = await api(`/api/cases/${id}/${act}`, { method: "POST", body: "{}" });
