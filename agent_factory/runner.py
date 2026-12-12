@@ -94,7 +94,7 @@ def read_inbox(tm, log: SessionLog | None = None) -> dict:
     for mail in tm.outbox.fetch_new(tm.clock() - timedelta(days=INBOX_LOOKBACK_DAYS)):
         hit = _match(tm, mail)
         if hit is None:
-            out["unmatched"].append({"message_id": mail.message_id, "sender": mail.sender, "subject": mail.subject})
+            out["unmatched"].append({"message_id": mail.message_id, "sender": mail.sender, "subject": mail.subject, "body": mail.body})
             continue
         case, sid = hit
         if tm.case_db.execute("SELECT 1 FROM message WHERE case_id=? AND channel_msg_id=?",

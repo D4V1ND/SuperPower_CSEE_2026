@@ -12,6 +12,8 @@ import os
 import re
 import sqlite3
 import threading
+import time
+import traceback
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from functools import lru_cache
@@ -29,7 +31,7 @@ load_dotenv()   # before the imports below read the environment (DATA_ROOT, CLAI
 
 from data_factory import backend
 
-from app import places
+from app import colleagues, places
 
 from data_factory.sync import data_path
 from toolkit import casestore as cs
@@ -38,6 +40,7 @@ from toolkit.data import has_table, jlist, query
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")  # the agents (OpenAI SDK) and the mail transport read their keys from os.environ
 CLAIMS_DB = data_path("CLAIMS_DB", "data/served.sqlite")
+os.environ.setdefault("CLAIMS_DB", str(CLAIMS_DB))  # the agent reads the served copy too: the pipeline deletes claims.sqlite on each rebuild
 CASE_DB = data_path("CASE_DB", "data/cases.sqlite")
 SESSION_LOG = data_path("SESSION_LOG", "logs/sessions.jsonl")
 DATA_ROOT = data_path("DATA_ROOT", "data/portal") if os.environ.get("DATA_ROOT") else \
@@ -54,7 +57,51 @@ async def lifespan(_: FastAPI):
         backend.publish()
     if minutes > 0:
         threading.Thread(target=backend.refresh_every, args=(minutes,), daemon=True).start()
+    inbox = float(os.environ.get("INBOX_POLL_SECONDS", "5"))
+    if inbox > 0:
+        threading.Thread(target=read_inbox_every, args=(inbox,), daemon=True).start()
     yield
+
+
+def read_inbox_every(seconds: float) -> None:
+    """Every 5 seconds (INBOX_POLL_SECONDS; 0 = off): store and classify new Supplier replies, then run the agent on each
+    Auto-run case that has something to do (just opened, or a reply came in). Other cases wait for Run agent / Run cycle.
+    ponytail: one thread does mail and agent runs, so a long run delays the next mail check; and a press of Run agent
+    during an auto run can run the same case twice. Split the thread or add a per-case lock if either shows up."""
+    from agent_factory import review
+    from agent_factory.runner import RUNNABLE, make_manager, read_inbox, run_case
+    tried: dict[str, str] = {}   # case_id -> updated_at of the last auto run, so a failing run is not retried until the case changes
+    while True:
+        tm = None
+        try:
+            tm = review.install(make_manager())
+            out = read_inbox(tm)
+            if out["stored"]:
+                print("inbox:", [(m["case_id"], m["category"], m["state"]) for m in out["stored"]], flush=True)
+            if os.environ.get("ASK_COLLEAGUES", "1") != "0":
+                answered = colleagues.read_answers(tm.case_db, out["unmatched"], DATA_ROOT, apply_decision)
+                # ponytail: mail to colleagues skips the agent's mail review (it is built from the escalation, not
+                # written freely); route it through tm.outbox if that review should see internal mail too.
+                raw = getattr(tm.outbox, "inner", tm.outbox)
+                asked = colleagues.ask_open_escalations(tm.case_db, raw, tm.config["mail"]["sender"], DATA_ROOT)
+                if answered or asked:
+                    print("colleagues:", {"asked": asked, "answered": answered}, flush=True)
+            tm.case_db.execute("create table if not exists auto_run (case_id text primary key)")
+            for cid, updated in tm.case_db.execute(
+                    f'select c.case_id, c.updated_at from auto_run a join "case" c using (case_id) '
+                    f'where c.state in ({",".join("?" * len(RUNNABLE))})', RUNNABLE).fetchall():
+                if tried.get(cid) == updated:
+                    continue
+                res = run_case(cid, tm)
+                tried[cid] = cs.get_case(tm.case_db, cid)["updated_at"]
+                print("auto-run:", cid, res.get("error") or res.get("state") or res.get("action"), flush=True)
+        except Exception:  # mailbox down or no mail settings: try again next round
+            traceback.print_exc()
+        finally:
+            if tm:
+                tm.claims_db.close()
+                tm.case_db.close()
+        time.sleep(seconds)
 
 
 app = FastAPI(title="SuperPower", lifespan=lifespan)
@@ -113,7 +160,13 @@ def claims() -> Optional[sqlite3.Connection]:
 
 def cases_db() -> sqlite3.Connection:
     CASE_DB.parent.mkdir(parents=True, exist_ok=True)
-    return cs.connect(str(CASE_DB))
+    con = cs.connect(str(CASE_DB))
+    con.execute("create table if not exists auto_run (case_id text primary key)")   # cases the agent runs on its own
+    return con
+
+
+def auto_ids(con) -> set[str]:
+    return {r[0] for r in con.execute("select case_id from auto_run")}
 
 
 def rows(con, sql: str, params: tuple = ()) -> list[dict]:
@@ -224,7 +277,7 @@ def draft_of(con, case: dict) -> Optional[dict]:
     return dict(r) if r else None
 
 
-def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool) -> dict:
+def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool, auto: bool = False) -> dict:
     part = case.get("part_id")
     r = ro.get(part) or {}
     return {
@@ -237,6 +290,7 @@ def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool) 
         "line_stopper": case["trigger_type"] == "line_stopper" or (case.get("order_number"), part) in stoppers,
         "open_questions": questions,
         "pending_draft": draft,
+        "auto_run": auto,
     }
 
 
@@ -256,7 +310,8 @@ def list_cases(state: Optional[str] = None):
     if state:
         states = state.split(",")
         sql, args = sql + f" where state in ({','.join('?' * len(states))})", tuple(states)
-    out = [summary(c, sups, names, ro, stoppers, qs.get(c["case_id"], 0), draft_of(con, c) is not None)
+    autos = auto_ids(con)
+    out = [summary(c, sups, names, ro, stoppers, qs.get(c["case_id"], 0), draft_of(con, c) is not None, c["case_id"] in autos)
            for c in map(cs.case_dict, con.execute(sql, args).fetchall())]
     return sorted(out, key=_priority)
 
@@ -293,8 +348,10 @@ def get_case(case_id: str):
     stoppers = line_stoppers(cl, ro, ships)
     questions = cs.list_questions(con, case_id)
     draft = draft_of(con, case)
+    people = {c["email"]: c for c in colleagues.contacts(DATA_ROOT)}
     return {
-        "case": {**summary(case, sups, names, ro, stoppers, sum(q["status"] == "open" for q in questions), draft is not None),
+        "case": {**summary(case, sups, names, ro, stoppers, sum(q["status"] == "open" for q in questions), draft is not None,
+                         case_id in auto_ids(con)),
                  **{k: case.get(k) for k in ("trigger_snapshot", "original_terms", "current_offer", "outcome_note",
                                              "return_state", "closed_at", "version")}},
         "order": {**order[0], "src": src(order[0])} if order else None,
@@ -304,7 +361,8 @@ def get_case(case_id: str):
         "run_out": ro.get(p),
         "line_stopper": stoppers.get((o, p)),
         "shipments": [s for s in ships if any(c[0] == o and c[1] in (p, "*") for c in s["carries"])],
-        "messages": cs.get_messages(con, case_id, last_n=500),
+        "messages": [{**m, "contact": people.get(m["supplier_id"][len(colleagues.TAG):]) if m["supplier_id"].startswith(colleagues.TAG) else None}
+                     for m in cs.get_messages(con, case_id, last_n=500)],
         "questions": questions,
         "candidates": cs.list_candidates(con, case_id),
         "followups": cs.list_followups(con, case_id),
@@ -358,6 +416,57 @@ def takeover(case_id: str, body: dict = Body(default={})):
     if case["state"] == "closed":
         raise HTTPException(409, "case is closed")
     return _take(con, case, _who(body), body.get("note", ""))
+
+
+@app.post("/api/cases/{case_id}/auto")
+def set_auto(case_id: str, body: dict = Body(...)):
+    """Switch Auto-run for one case: the background loop then runs its agent whenever the case has something to do."""
+    con = cases_db()
+    cs.get_case(con, case_id)
+    on = bool(body.get("on"))
+    con.execute("insert or ignore into auto_run values (?)" if on else "delete from auto_run where case_id=?", (case_id,))
+    con.commit()
+    cs.audit_write(con, actor=f"human:{_who(body)}", case_id=case_id, tool="auto_run", decision="on" if on else "off")
+    return {"case_id": case_id, "auto_run": on}
+
+
+@app.post("/api/cases/{case_id}/decide")
+def decide(case_id: str, body: dict = Body(...)):
+    """A person picks one option of the agent's escalation. A closing option closes the case; any other goes back to
+    the agent, with the choice saved as an answered question that case_get shows it on its next run."""
+    con = cases_db()
+    case = cs.get_case(con, case_id)
+    eid = (case.get("pending_action") or {}).get("escalation_id")
+    e = con.execute("select * from escalation where escalation_id=?", (eid,)).fetchone() if eid else None
+    if case["state"] != "awaiting_human" or not e:
+        raise HTTPException(409, "this case has no open escalation")
+    opt = next((o for o in json.loads(e["options"] or "[]") if o.get("key") == body.get("option")), None)
+    if not opt:
+        raise HTTPException(400, "unknown option")
+    return apply_decision(con, case, e, opt, _who(body))
+
+
+def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
+    """One option of an escalation, chosen by a person in the app or by email."""
+    case_id, note = case["case_id"], f"{who} chose: {opt['label']}"
+    cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision=opt["key"], input={"option": opt})
+    con.execute("update escalation set status='decided' where escalation_id=?", (e["escalation_id"],))
+    con.commit()
+    # ponytail: the agent names the option keys; "close" in the key means close. Add an explicit flag to the options if this misfires.
+    if "close" in opt["key"]:
+        return cs.transition(con, case_id, "closed", actor=f"human:{who}", outcome="resolved_by_human", note=note, tool="decide")
+    q = cs.add_question(con, case_id, f"Escalation: {e['brief']}")
+    cs.answer_question(con, case_id, q["qid"], f"{opt['label']}. {opt.get('consequence') or ''}".strip())
+    # A choice that authorizes looking for other Suppliers needs the agent that can: supplier_fallback finds known
+    # alternatives and sends them RFQs, and still escalates before any order or switch.
+    # ponytail: read from the option's key and label; give options an explicit "next bundle" if this misfires.
+    if case.get("bundle") != "supplier_fallback" and ALT_SOURCING.search(f"{opt['key']} {opt['label']}"):
+        cs.update_case_fields(con, case_id, bundle="supplier_fallback")
+        cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision="bundle supplier_fallback")
+    return cs.transition(con, case_id, "reply_received", actor=f"human:{who}", note=note, tool="decide")
+
+
+ALT_SOURCING = re.compile(r"alternat|sourcing|other supplier|second source|backup supplier|\brfq\b|quot", re.I)
 
 
 @app.post("/api/cases/{case_id}/close")
@@ -442,6 +551,9 @@ def inbox(limit: int = 40):
             e = dict(e)
             item["escalation"] = {"reason": e["reason"], "brief": e["brief"], "owner": e["owner"], "recommended": e["recommended"],
                                   "options": _json(e["options"]) or [], "flags": _json(e["flags"]) or []}
+            ask = con.execute("select supplier_id from message where idempotency_key=?", (f"{e['escalation_id']}:ask",)).fetchone()
+            who = {c["email"]: c for c in colleagues.contacts(DATA_ROOT)}.get(ask[0][len(colleagues.TAG):]) if ask else None
+            item["escalation"]["asked"] = f"{who['name']}, {who['role']}" if who else None
         needs.append(item)
     needs.sort(key=lambda n: (not n["line_stopper"], n["run_out_day"] or n["need_date"] or "9999", n["case_id"]))
 
@@ -498,6 +610,123 @@ def parts():
             "open_cases": open_by_part.get(r["part_id"], 0)} for r in ro.values()]
     out.sort(key=lambda r: (r["run_out_day"] is None, r["run_out_day"] or "", r["part_id"]))
     return {"parts": out, "hint": None if has_table(cl, "order_state") else HINT_STATE}
+
+
+@lru_cache(maxsize=None)
+def std_costs() -> dict[str, dict]:
+    """Standard cost per finished product: any CSV under the data root with a product_id and a std_cost[_<currency>] column.
+    ponytail: read by column name, like coordinates(); move it into the pipeline as a product Claim when a Recipe needs it."""
+    out = {}
+    for p in sorted(DATA_ROOT.rglob("*.csv")):
+        try:
+            with open(p, newline="", encoding="utf-8-sig") as f:
+                r = csv.DictReader(f)
+                col = next((c for c in r.fieldnames or () if c.lower().startswith("std_cost")), None)
+                if not col or "product_id" not in r.fieldnames:
+                    continue
+                cur = col[len("std_cost_"):].upper() or None
+                for i, row in enumerate(r, 2):
+                    if row.get("product_id") and _float(row[col]) is not None:
+                        out[row["product_id"]] = {"cost": _float(row[col]), "currency": cur, "name": row.get("name"),
+                                                  "line": row.get("assembly_line"),
+                                                  "src": {"file": p.relative_to(DATA_ROOT).as_posix(), "row": i}}
+        except (OSError, UnicodeDecodeError, csv.Error):
+            continue
+    return out
+
+
+def _days(a, b) -> Optional[int]:
+    return (date.fromisoformat(str(b)[:10]) - date.fromisoformat(str(a)[:10])).days if a and b else None
+
+
+@app.get("/api/money")
+def money():
+    """Three money views from the Claims: what a stopped line costs per day at standard cost, how reliably each Supplier
+    delivers, and what each Part has cost from each Supplier over time."""
+    cl = claims()
+    if not cl:
+        return {"lines": [], "suppliers": [], "parts": [], "hint": HINT_CLAIMS}
+    t = today().isoformat()
+    ro, ships = run_out(cl), shipments(cl)
+    stopped = {p for _, p in line_stoppers(cl, ro, ships)}
+    names, sups, costs = part_names(cl), suppliers(cl), std_costs()
+    sup_name = lambda sid: (sups.get(sid) or {}).get("name") or sid
+
+    # 1. a stopped line: the plan's pumps per day at standard cost, and the Part of its Bill of Materials that runs out first
+    bom: dict[str, list] = {}
+    for r in rows(cl, "select product_id, part_id from bom where coalesce(valid_from, '') <= ? and coalesce(valid_to, '9999') >= ?", (t, t)):
+        bom.setdefault(r["product_id"], []).append(r["part_id"])
+    lines = []
+    for p in rows(cl, "select * from production_plan"):
+        c = costs.get(p["product_id"]) or {}
+        outs = sorted((ro[x]["run_out_day"], x) for x in bom.get(p["product_id"], []) if (ro.get(x) or {}).get("run_out_day"))
+        first = outs[0][1] if outs else None
+        lines.append({"product_id": p["product_id"], "name": c.get("name"), "line": c.get("line"),
+                      "units_per_day": p["units_per_day"], "unit_cost": c.get("cost"), "currency": c.get("currency"),
+                      "per_day": p["units_per_day"] * c["cost"] if c and p["units_per_day"] is not None else None,
+                      "first_out": {"part_id": first, "name": names.get(first), "run_out_day": outs[0][0],
+                                    "line_stopper": first in stopped} if first else None,
+                      "src": src(p), "cost_src": c.get("src")})
+
+    # 2. reliability: a delivered Order Line is on time when its last Goods Receipt is on or before the requested date
+    got = {(r["order_number"], r["part_id"]): r for r in rows(
+        cl, "select order_number, part_id, min(receipt_date) first, max(receipt_date) last from receipt_state group by 1, 2")}
+    orders = rows(cl, "select * from order_state where status <> 'cancelled' order by order_date")
+    rel: dict[str, dict] = {}
+    for o in orders:
+        s = rel.setdefault(o["supplier_id"], {"supplier_id": o["supplier_id"], "name": sup_name(o["supplier_id"]), "since": o["order_date"],
+                                              "delivered": 0, "on_time": 0, "late_days": [], "open": 0, "slipping": 0, "slip_days": []})
+        g = got.get((o["order_number"], o["part_id"]))
+        if o["status"] == "delivered" and g and o.get("requested_date"):
+            late = _days(o["requested_date"], g["last"])
+            s["delivered"] += 1
+            s["on_time"] += late <= 0
+            if late > 0:
+                s["late_days"].append(late)
+        elif o["status"] == "open":
+            s["open"] += 1
+            slip = _days(o.get("requested_date"), o.get("promised_date"))
+            if slip and slip > 0:
+                s["slipping"] += 1
+                s["slip_days"].append(slip)
+    avg = lambda xs: round(sum(xs) / len(xs), 1) if xs else None
+    reliability = sorted(({**{k: v for k, v in s.items() if k not in ("late_days", "slip_days")},
+                           "avg_days_late": avg(s.pop("late_days")), "avg_slip_days": avg(s.pop("slip_days"))} for s in rel.values()),
+                         key=lambda s: (s["on_time"] / s["delivered"] if s["delivered"] else 1, s["name"]))
+
+    # 3. what each Part cost from each Supplier: every price change in order-date order, and the usual lead time.
+    # Lines without a currency take the Supplier's only known currency for that Part, and say so.
+    by: dict[tuple, dict] = {}
+    for o in orders:
+        if o.get("unit_price") is None:
+            continue
+        b = by.setdefault((o["part_id"], o["supplier_id"]), {"steps": [], "currencies": set(), "unpriced_currency": 0, "lead": []})
+        if not b["steps"] or b["steps"][-1]["price"] != o["unit_price"]:
+            b["steps"].append({"date": o["order_date"], "price": o["unit_price"]})
+        b["last_order"] = o["order_date"]
+        if o.get("currency"):
+            b["currencies"].add(o["currency"])
+        else:
+            b["unpriced_currency"] += 1
+        g = got.get((o["order_number"], o["part_id"]))
+        if g and _days(o["order_date"], g["first"]) is not None:
+            b["lead"].append(_days(o["order_date"], g["first"]))
+    parts: dict[str, dict] = {}
+    for (pid, sid), b in by.items():
+        cur = next(iter(b["currencies"])) if len(b["currencies"]) == 1 else None
+        first, last = b["steps"][0]["price"], b["steps"][-1]["price"]
+        r = ro.get(pid) or {}
+        part = parts.setdefault(pid, {"part_id": pid, "name": names.get(pid), "run_out_day": r.get("run_out_day"),
+                                      "line_stopper": pid in stopped, "suppliers": []})
+        part["suppliers"].append({"supplier_id": sid, "name": sup_name(sid), "currency": cur,
+                                  "currency_assumed": bool(cur and b["unpriced_currency"]),
+                                  "price": last, "first_price": first, "since": b["steps"][0]["date"], "last_order": b["last_order"],
+                                  "change_pct": round(100 * (last - first) / first, 1) if first and (cur or not b["currencies"]) else None,
+                                  "steps": b["steps"], "lead_days": round(avg(b["lead"])) if b["lead"] else None})
+    for p in parts.values():
+        p["suppliers"].sort(key=lambda s: s["last_order"], reverse=True)
+    out_parts = sorted(parts.values(), key=lambda p: (p["run_out_day"] is None, p["run_out_day"] or "", p["part_id"]))
+    return {"today": t, "lines": lines, "suppliers": reliability, "parts": out_parts, "hint": None}
 
 
 _CLAIM = re.compile(r"^(?P<value>.*) \((?P<file>.+) row (?P<row>[^)]+)\)$")

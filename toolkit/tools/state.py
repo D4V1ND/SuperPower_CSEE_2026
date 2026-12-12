@@ -5,6 +5,7 @@ wrapped (`items` + `truncated`, or `found`). Unknown ids give an empty wrapper, 
 """
 from __future__ import annotations
 
+import re
 from datetime import date
 from typing import Annotated, Literal
 
@@ -262,7 +263,7 @@ def list_known_suppliers(ctx: ToolContext,
 
 class Candidate(BaseModel):
     supplier: Supplier
-    basis: Literal["terms_for_part", "past_orders_for_part", "same_product_parts"]
+    basis: Literal["terms_for_part", "past_orders_for_part", "similar_parts", "same_product_parts"]
     evidence_parts: list[str] = []
     last_order_date: str | None = None
     terms: AgreedTerms | None = None
@@ -281,7 +282,8 @@ def find_alternative_suppliers(ctx: ToolContext,
                                exclude_supplier_ids: Annotated[list[str], Field(description="Suppliers to leave out, e.g. the failing one")] = [],
                                limit: Annotated[int, Field(description="Max candidates")] = 5) -> Candidates:
     """Known Suppliers that could cover a Part when the current one cannot.
-    Ranked by evidence: terms or past orders for this Part, then Suppliers of Parts used in the same products (weak).
+    Ranked by evidence: terms or past orders for this Part, then Suppliers of similar Parts (sharing words of the
+    name, e.g. "die-cast aluminium"), then Suppliers of Parts used in the same products (weak).
     Excludes the failing Supplier and Suppliers without an email (listed in `unreachable`). Returns candidates only;
     contacting one is an action, placing the order is a commit for a human. Empty list: escalate."""
     con, today = ctx.claims_db, _today(ctx)
@@ -295,6 +297,16 @@ def find_alternative_suppliers(ctx: ToolContext,
         s = r["supplier_id"]
         if s in known and s not in excl and s not in found:
             found[s] = (2, [part_id], None)
+    # ponytail: name words stand in for a part category the data does not carry; map a category field if one appears.
+    words = lambda n: set(re.findall(r"[a-z]{4,}", (n or "").lower())) - {"with", "part", "assembly", "unit"}
+    mine = words(next(iter(data.query(con, "select name from part where part_id=?", (part_id,))), {}).get("name"))
+    for r in data.query(con, "select distinct o.supplier_id, o.part_id, p.name from order_state o join part p using (part_id) "
+                             "where o.part_id<>?", (part_id,)):
+        s = r["supplier_id"]
+        if mine & words(r["name"]) and s in known and s not in excl and s not in found:
+            found[s] = (3, [r["part_id"]], None)
+        elif found.get(s, (0,))[0] == 3 and mine & words(r["name"]) and r["part_id"] not in found[s][1]:
+            found[s][1].append(r["part_id"])
     prods = [r["product_id"] for r in data.query(con, "select distinct product_id from bom where part_id=?", (part_id,))]
     for p in prods:
         for b in data.query(con, "select part_id from bom where product_id=? and part_id<>?", (p, part_id)):
@@ -303,8 +315,8 @@ def find_alternative_suppliers(ctx: ToolContext,
                 if s in known and s not in excl:
                     cur = found.get(s)
                     if cur is None:
-                        found[s] = (3, [b["part_id"]], None)
-                    elif cur[0] == 3 and b["part_id"] not in cur[1]:
+                        found[s] = (4, [b["part_id"]], None)
+                    elif cur[0] == 4 and b["part_id"] not in cur[1]:
                         cur[1].append(b["part_id"])
     cands, unreachable = [], []
     for s, (rank, ev, terms) in found.items():
@@ -315,7 +327,7 @@ def find_alternative_suppliers(ctx: ToolContext,
                           ",".join("?" * len(ev)), (s, *ev))
         sup = _supplier(con, known[s], today)
         cands.append((rank, sup.late_lines, s, Candidate(
-            supplier=sup, basis=("terms_for_part", "past_orders_for_part", "same_product_parts")[rank - 1],
+            supplier=sup, basis=("terms_for_part", "past_orders_for_part", "similar_parts", "same_product_parts")[rank - 1],
             evidence_parts=ev, last_order_date=last[0]["d"] if last else None, terms=terms,
             open_lines=sup.open_lines, late_lines=sup.late_lines)))
     cands.sort(key=lambda t: t[:3])
