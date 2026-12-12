@@ -368,8 +368,9 @@ export function enterDash() {
   if (focusKey) unfocus();
   setHover(null);
   g.kick?.(5);
+  setTimeout(() => { if (document.body.classList.contains("dashing")) g.resetView?.(); }, 900);   // out of sight by then: back to the default view
 }
-export function leaveDash() { g?.kick?.(-4); }
+export function leaveDash() { g?.resetView?.(); }
 export function home() { if (focusKey) unfocus(); }
 export const isZoomed = () => !!focusKey || !!g?.isZoomed?.();
 document.getElementById("place-search").addEventListener("input", () => renderPlaces());

@@ -90,7 +90,8 @@ def ask_open_escalations(con, outbox, sender: str, root: Path, now=None, signoff
         opts = json.loads(e["options"] or "[]")
         ref = f"Order {case.get('order_number')}/{case.get('line_number')}" if case.get("order_number") else case["case_id"]
         subject = with_case_token(f"Decision needed: {ref}", case["case_id"])
-        body = (f"Hello {re.sub(r'^(Dr|Prof)\.\s*', '', who['name']).split()[0]},\n\n"
+        first = re.sub(r"^(Dr|Prof)\.\s*", "", who["name"]).split()[0]   # a regex with backslashes cannot sit inside an f-string before Python 3.12
+        body = (f"Hello {first},\n\n"
                 f"{e['brief']}\n\nOptions:\n"
                 + "\n".join(f"{i}. {o['label']}{' (recommended)' if o['key'] == e['recommended'] else ''}: {o.get('consequence') or ''}"
                             for i, o in enumerate(opts, 1))
