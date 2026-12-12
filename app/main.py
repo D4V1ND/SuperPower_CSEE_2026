@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import traceback
@@ -280,6 +281,11 @@ def draft_of(con, case: dict) -> Optional[dict]:
     return dict(r) if r else None
 
 
+def _running_cases() -> set:
+    """Cases whose agent is working now. Nothing runs if the runner was never loaded."""
+    return getattr(sys.modules.get("agent_factory.runner"), "RUNNING", set())
+
+
 def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool, auto: bool = False) -> dict:
     part = case.get("part_id")
     r = ro.get(part) or {}
@@ -294,6 +300,7 @@ def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool, 
         "open_questions": questions,
         "pending_draft": draft,
         "auto_run": auto,
+        "running": case["case_id"] in _running_cases(),
     }
 
 
@@ -449,7 +456,11 @@ def decide(case_id: str, body: dict = Body(...)):
     e = con.execute("select * from escalation where escalation_id=?", (eid,)).fetchone() if eid else None
     if case["state"] != "awaiting_human" or not e:
         raise HTTPException(409, "this case has no open escalation")
-    opt = next((o for o in json.loads(e["options"] or "[]") if o.get("key") == body.get("option")), None)
+    own = str(body.get("answer") or "").strip()
+    if own:   # the person's own words instead of one of the agent's options
+        opt = {"key": "own_answer", "label": own[:1500], "consequence": "", "own": True}
+    else:
+        opt = next((o for o in json.loads(e["options"] or "[]") if o.get("key") == body.get("option")), None)
     if not opt:
         raise HTTPException(400, "unknown option")
     return apply_decision(con, case, e, opt, _who(body))
@@ -457,7 +468,7 @@ def decide(case_id: str, body: dict = Body(...)):
 
 def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
     """One option of an escalation, chosen by a person in the app or by email."""
-    case_id, note = case["case_id"], f"{who} chose: {opt['label']}"
+    case_id, note = case["case_id"], f"{who} {'answered' if opt.get('own') else 'chose'}: {opt['label']}"
     cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision=opt["key"], input={"option": opt})
     con.execute("update escalation set status='decided' where escalation_id=?", (e["escalation_id"],))
     con.commit()
@@ -465,7 +476,8 @@ def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
     if "close" in opt["key"]:
         return cs.transition(con, case_id, "closed", actor=f"human:{who}", outcome="resolved_by_human", note=note, tool="decide")
     q = cs.add_question(con, case_id, f"Escalation: {e['brief']}")
-    cs.answer_question(con, case_id, q["qid"], f"{opt['label']}. {opt.get('consequence') or ''}".strip())
+    cs.answer_question(con, case_id, q["qid"], f"The buyer's own instruction: {opt['label']}" if opt.get("own")
+                       else f"{opt['label']}. {opt.get('consequence') or ''}".strip())
     # A choice that authorizes looking for other Suppliers needs the agent that can: supplier_fallback finds known
     # alternatives and sends them RFQs, and still escalates before any order or switch.
     # ponytail: read from the option's key and label; give options an explicit "next bundle" if this misfires.
@@ -542,7 +554,9 @@ def answer_case_question(case_id: str, qid: str, body: dict = Body(...)):
 @app.post("/api/cases/{case_id}/run")
 def run_one(case_id: str):  # sync def: FastAPI runs it in its threadpool
     cs.get_case(cases_db(), case_id)
-    from agent_factory.runner import run_case
+    from agent_factory.runner import RUNNING, run_case
+    if case_id in RUNNING:
+        raise HTTPException(409, "the agent is already running on this case")
     return run_case(case_id)
 
 
