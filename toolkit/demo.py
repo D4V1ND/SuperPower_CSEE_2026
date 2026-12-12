@@ -93,7 +93,8 @@ async def price_guard_agent(s: Session) -> dict:
         "reason": "changed_conditions", "flags": ["price_changed"], "evidence": EVIDENCE,
         "brief": "Supplier S-1 raised the unit price from 10.00 to 11.50 EUR on PO-100/1.",
         "options": [{"key": "hold", "label": "Hold the agreed price", "consequence": "May delay delivery"},
-                    {"key": "accept", "label": "Accept 11.50", "consequence": "Spend increases"}],
+                    {"key": "accept", "label": "Accept 11.50 EUR", "consequence": "Spend increases",
+                     "terms": {"unit_price": "11.50", "currency": "EUR"}}],
         "recommended": "hold"})
     return out
 

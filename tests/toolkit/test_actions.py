@@ -131,6 +131,39 @@ def test_reply_email_keeps_thread_and_blocks_financial_accept_counter(env):
     assert cs.get_case(con, case["case_id"])["state"] == "awaiting_reply"
 
 
+def test_accept_with_a_persons_approval_passes_only_the_approved_price(env):
+    con, case, tr, mk, _ = env
+    run(ta.send_email, mk(), case_id=case["case_id"], supplier_id="S-1", template="late_confirmation", facts=FACTS, evidence=EV)
+    mid = _inbound(con, case)
+    con.execute("insert into approval(case_id, approver, terms, at) values (?, 'Ann', '{\"unit_price\": \"11.00\"}', 'x')",
+                (case["case_id"],))
+    f = lambda p: {**FACTS, "values": {"new_price": p}, "ask": f"new unit price {p} EUR"}
+    r = run(ta.reply_email, mk(), case_id=case["case_id"], in_reply_to=mid, template="accept", facts=f("11.50"), evidence=EV)
+    assert r["error"] == "needs_approval"
+    r = run(ta.reply_email, mk(), case_id=case["case_id"], in_reply_to=mid, template="accept", facts=f("11.00"), evidence=EV)
+    assert r["ok"], r
+    assert "11.00" in tr.sent[-1].body
+
+
+def test_the_last_question_to_people_needs_a_safe_option(env):
+    from toolkit import policy as P
+    con, case, tr, mk, _ = env
+    accept = {"key": "accept", "label": "Accept 11.00 EUR", "consequence": "", "terms": {"unit_price": "11.00"}}
+    air = {"key": "air", "label": "Book air freight", "consequence": "4,000 EUR"}
+    hold = {"key": "hold", "label": "Hold the agreed price", "consequence": ""}
+    assert P.safe_default([accept, air]) is None and P.safe_default([accept, air, hold]) == hold
+    assert P.safe_default([{"key": "keep", "label": "Keep it and accept the new order date"}]) is None
+    for i in range(2):   # two earlier pauses for a person
+        cs.transition(con, case["case_id"], "awaiting_human", actor="agent:a1", human_reason="question", note=f"q{i}")
+        cs.transition(con, case["case_id"], "reply_received", actor="human:ann", note="answered")
+    r = run(ta.escalate_to_human, mk(), case_id=case["case_id"], reason="changed_conditions", brief="price up",
+            options=[accept, air], evidence=EV, flags=["price_changed"])
+    assert r["error"] == "invalid_input" and r["message"].startswith("last_question")
+    r = run(ta.escalate_to_human, mk(), case_id=case["case_id"], reason="changed_conditions", brief="price up",
+            options=[accept, hold], evidence=EV, flags=["price_changed"])
+    assert r["ok"], r
+
+
 def test_accept_allowed_for_non_financial_date_change(env):
     con, case, tr, mk, _ = env
     run(ta.send_email, mk(), case_id=case["case_id"], supplier_id="S-1", template="late_confirmation", facts=FACTS, evidence=EV)
@@ -210,7 +243,12 @@ def test_send_rfq_per_candidate_and_scope_rules(env):
 
 def test_escalate_sets_awaiting_human_with_reason_and_is_idempotent(env):
     con, case, tr, mk, _ = env
-    opts = [{"key": "accept", "label": "Accept new price", "consequence": "+10%", "cost_delta": "1000"},
+    bare = [{"key": "accept", "label": "Accept new price", "consequence": "+10%"}]
+    r = run(ta.escalate_to_human, mk(), case_id=case["case_id"], reason="changed_conditions", brief="price up 10%",
+            options=bare, evidence=EV, flags=["price_changed"])
+    assert r["error"] == "invalid_input" and "figures" in r["message"]   # a person approves an exact figure
+    opts = [{"key": "accept", "label": "Accept 11.00 EUR", "consequence": "+10%", "cost_delta": "1000",
+             "terms": {"unit_price": "11.00", "currency": "EUR"}},
             {"key": "reject", "label": "Hold price", "consequence": "delay"}]
     r = run(ta.escalate_to_human, mk(), case_id=case["case_id"], reason="changed_conditions", brief="price up 10%",
             options=opts, recommended="reject", evidence=EV, flags=["price_changed"])

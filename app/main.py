@@ -81,6 +81,7 @@ def read_inbox_every(seconds: float) -> None:
             if os.environ.get("ASK_COLLEAGUES", "1") != "0":
                 answered = colleagues.read_answers(tm.case_db, out["unmatched"], DATA_ROOT,
                                                    lambda *a, tm=tm: apply_reply(tm, *a))
+                answered += colleagues.apply_defaults(tm.case_db, lambda *a, tm=tm: apply_reply(tm, *a))
                 # ponytail: mail to colleagues skips the agent's mail review (it is built from the escalation, not
                 # written freely); route it through tm.outbox if that review should see internal mail too.
                 raw = getattr(tm.outbox, "inner", tm.outbox)
@@ -473,18 +474,41 @@ def decide(case_id: str, body: dict = Body(...)):
     return apply_decision(con, case, e, opt, _who(body))
 
 
-def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
-    """One option of an escalation, chosen by a person in the app or by email."""
-    case_id, note = case["case_id"], f"{who} {'answered' if opt.get('own') else 'chose'}: {opt['label']}"
+def apply_decision(con, case: dict, e, opt: dict, who: str, by: Optional[dict] = None) -> dict:
+    """One option of an escalation, chosen by a person in the app or by email (by: their role and reply message).
+    An option with exact figures (terms) is an approval: by email it must be within the person's limit in the
+    approval policy, else the decision moves to the role that may approve it."""
+    case_id, note, terms = case["case_id"], f"{who} {'answered' if opt.get('own') else 'chose'}: {opt['label']}", opt.get("terms")
+    if terms and by:
+        t = case.get("original_terms") or {}
+        # ponytail: qty x unit price in the order's currency, compared with the policy's EUR limits as if EUR. Too strict
+        # (never too lax) for CNY, INR and USD; add exchange rates when a currency above EUR (GBP, CHF) shows up.
+        value = float(terms.get("quantity") or t.get("quantity") or 0) * float(terms.get("unit_price") or t.get("unit_price") or 0)
+        if value >= colleagues.limit(DATA_ROOT, by["role"]):
+            need = colleagues.approver(DATA_ROOT, value)
+            con.execute("update escalation set owner=? where escalation_id=?", (need, e["escalation_id"]))
+            cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision="above_limit",
+                           input={"option": opt["key"], "role": by["role"], "order_value": value, "needs": need})
+            return {"refused": f"above_limit: needs {need}"}
     cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision=opt["key"], input={"option": opt})
     con.execute("update escalation set status='decided' where escalation_id=?", (e["escalation_id"],))
+    con.execute("update approval set used_message_id='superseded' where case_id=? and used_message_id is null", (case_id,))
+    if terms:   # lets exactly one Supplier email with these figures through the financial rule (toolkit/policy.py)
+        # ponytail: the app has no sign-in, so a choice made there carries no role and no limit check
+        con.execute("insert into approval(case_id, escalation_id, approver, role, terms, reply_message_id, at) "
+                    "values (?,?,?,?,?,?,?)", (case_id, e["escalation_id"], who, (by or {}).get("role"),
+                                               json.dumps(terms), (by or {}).get("reply_id"), cs._ts(cs._now(None))))
+        cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision="approval", output=terms,
+                       commit=False)
     con.commit()
     # ponytail: the agent names the option keys; "close" in the key means close. Add an explicit flag to the options if this misfires.
     if "close" in opt["key"]:
         return cs.transition(con, case_id, "closed", actor=f"human:{who}", outcome="resolved_by_human", note=note, tool="decide")
     q = cs.add_question(con, case_id, f"Escalation: {e['brief']}")
-    cs.answer_question(con, case_id, q["qid"], f"The buyer's own instruction: {opt['label']}" if opt.get("own")
-                       else f"{opt['label']}. {opt.get('consequence') or ''}".strip())
+    cs.answer_question(con, case_id, q["qid"], f"The buyer's own instruction: {opt['label']}" if opt.get("own") else (
+        f"{opt['label']}. {opt.get('consequence') or ''}".strip() + (
+            f" Approved figures: {json.dumps(terms)}. Send exactly one reply_email (template accept) whose facts.values "
+            "carry new_price (and new_quantity) equal to them, naming no other figure." if terms else "")))
     # A choice that authorizes looking for other Suppliers needs the agent that can: supplier_fallback finds known
     # alternatives and sends them RFQs, and still escalates before any order or switch.
     # ponytail: read from the option's key and label; give options an explicit "next bundle" if this misfires.
@@ -497,17 +521,31 @@ def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
 ALT_SOURCING = re.compile(r"alternat|sourcing|other supplier|second source|backup supplier|\brfq\b|quot", re.I)
 
 
-def apply_reply(tm, con, case: dict, p: dict, text: str, who: str) -> Optional[str]:
-    """A colleague's emailed reply to what the case waits on (colleagues.pending). Returns what it did, or None when the
-    reply is unclear and the case waits for a person in the app."""
+def apply_reply(tm, con, case: dict, p: dict, text: str, who: str, by: Optional[dict] = None) -> Optional[str]:
+    """A colleague's emailed reply to what the case waits on (colleagues.pending). With several numbered points, each
+    answered point is applied on its own: the other questions first, the main point (which hands the case back) last.
+    Returns what it did, or None when the reply is unclear and the case waits for a person in the app."""
+    items = p.get("items") or [p]
+    if len(items) == 1:
+        return _apply_one(tm, con, case, p, text, who, by, main=True)
+    parts = colleagues.per_item(text, items)
+    did = {i: _apply_one(tm, con, case, items[i - 1], parts[i], who, by, main=i == 1) for i in sorted(parts, reverse=True)}
+    return ", ".join(f"{i}:{did[i]}" for i in sorted(did)) or None
+
+
+def _apply_one(tm, con, case: dict, p: dict, text: str, who: str, by: Optional[dict], main: bool) -> Optional[str]:
     cid = case["case_id"]
+    if p["kind"] == "done":
+        return "already answered"
     if p["kind"] == "question":
+        k = colleagues.choice(text, p["options"]) if p["options"] else None
+        text = next(o["label"] for o in p["options"] if o["key"] == k) if k else text
         if not text:
             return None
         cs.answer_question(con, cid, p["key"], text)
         cs.audit_write(con, actor=f"human:{who}", case_id=cid, tool="answer_question", decision="answered",
                        input={"qid": p["key"], "note": text})
-        if not any(q["status"] == "open" for q in cs.list_questions(con, cid)):
+        if main and not any(q["status"] == "open" for q in cs.list_questions(con, cid)):
             cs.transition(con, cid, "reply_received", actor=f"human:{who}", note=f"{who} answered", tool="colleague_answer")
         return "answered"
     k = colleagues.choice(text, p["options"])
@@ -517,7 +555,7 @@ def apply_reply(tm, con, case: dict, p: dict, text: str, who: str) -> Optional[s
         return None
     opt = next(o for o in p["options"] if o["key"] == k)
     if p["kind"] == "escalation":
-        apply_decision(con, case, p["row"], opt, who)
+        return apply_decision(con, case, p["row"], opt, who, by).get("refused") or k
     elif k == "approve":
         from toolkit.core import ToolError
         try:
@@ -529,7 +567,7 @@ def apply_reply(tm, con, case: dict, p: dict, text: str, who: str) -> Optional[s
                       note=f"{who} closed it by email", tool="colleague_answer")
     else:   # rewrite a draft, or go on after a pause: the agent reads the words as an answered question next run
         q = cs.add_question(con, cid, f"{p['title']}: {p['text'][:400]}")
-        cs.answer_question(con, cid, q["qid"], text)
+        cs.answer_question(con, cid, q["qid"], re.sub(r"^\W*[1-9](?!\d)[.):,]?\s*", "", text) or opt["label"])   # the words, not "2."
         cs.transition(con, cid, "reply_received", actor=f"human:{who}", note=f"{who} by email: {opt['label']}",
                       tool="colleague_answer")
     return k
@@ -552,6 +590,10 @@ def answer_case_question(case_id: str, qid: str, body: dict = Body(...)):
     if not str(body.get("answer", "")).strip():
         raise HTTPException(422, "answer is empty")
     con = cases_db()
+    p = colleagues.pending(con, cs.get_case(con, case_id)) or {"items": [{}]}
+    if p["items"][0].get("kind") == "pause" and p["items"][0]["key"] == qid:   # directions for a stuck (or handed-over) case
+        return {"did": apply_reply(None, con, cs.get_case(con, case_id), {**p["items"][0], "items": p["items"][:1]},
+                                   body["answer"].strip(), _who(body))}
     q = cs.answer_question(con, case_id, qid, body["answer"].strip())
     cs.audit_write(con, actor=f"human:{_who(body)}", case_id=case_id, tool="answer_question", decision="answered",
                    input={"qid": qid, "note": body["answer"].strip()})
@@ -626,8 +668,13 @@ def inbox(limit: int = 40):
         if kind == "approval":
             d = draft_of(con, c)
             item["draft"] = {"message_id": d["message_id"], "subject": d["subject"], "body": d["body_text"]} if d else None
-        elif kind == "question":
-            item["questions"] = [{"qid": q["qid"], "text": q["text"]} for q in cs.list_questions(con, c["case_id"]) if q["status"] == "open"]
+        # every open question shows on the card, whatever else waits: one card asks everything at once
+        item["questions"] = [{"qid": q["qid"], "text": q["text"], "options": _json(q["options"]) or []}
+                             for q in cs.list_questions(con, c["case_id"]) if q["status"] == "open"]
+        p = colleagues.pending(con, c) or {}
+        item.update(round=p.get("round"), cap=cs.QUESTION_CAP, default=p.get("default"),
+                    pause_key=next((i["key"] for i in p.get("items", [])[:1] if i["kind"] == "pause"), None),
+                    handover=p["text"] if p.get("kind") == "handover" else None)
         pa = c.get("pending_action") if isinstance(c.get("pending_action"), dict) else {}
         item["asked"], item["note"] = colleagues.asked(con, c, DATA_ROOT), pa.get("escalation") or pa.get("reason")
         e = con.execute("select * from escalation where escalation_id=?", (pa.get("escalation_id"),)).fetchone() if pa.get("escalation_id") else None

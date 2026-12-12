@@ -158,9 +158,12 @@ class Question(BaseModel):
 def case_add_question(ctx: ToolContext,
                       text: Annotated[str | None, Field(description="New open question")] = None,
                       qid: Annotated[str | None, Field(description="Id of a question to mark answered")] = None,
-                      answer: Annotated[str | None, Field(description="The answer, with qid")] = None) -> Question:
-    """Record something you still need to know (from the supplier or a person).
-    Mark it answered later with qid and answer. Returns the question."""
+                      answer: Annotated[str | None, Field(description="The answer, with qid")] = None,
+                      options: Annotated[list[str] | None, Field(description="2 to 4 short answers to choose from, "
+                                                                 "e.g. ['Yes, split the delivery', 'No, keep one delivery']")] = None) -> Question:
+    """Record something you still need to know (from the supplier or a person). Give options wherever you can: a
+    person picks one faster than they write. Open questions go out with your next pause (escalate_to_human), all in
+    one message. Mark it answered later with qid and answer. Returns the question."""
     @_guard
     def run():
         con = _db(ctx)
@@ -169,7 +172,7 @@ def case_add_question(ctx: ToolContext,
                 raise cs.Invalid("qid needs an answer")
             q = cs.answer_question(con, ctx.case_id, qid, answer, ctx.now())
         elif text:
-            q = cs.add_question(con, ctx.case_id, text, ctx.now())
+            q = cs.add_question(con, ctx.case_id, text, ctx.now(), options=options)
         else:
             raise cs.Invalid("give text, or qid and answer")
         return Question(qid=q["qid"], text=q["text"], status=q["status"], answer=q["answer"])
