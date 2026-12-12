@@ -1,0 +1,82 @@
+# Bundles for the ToolManager (doc 06). Tools hold no policy; bundles hold no code.
+# Financial rule: anything financial needs a human (financial: human), no numeric auto-accept limits.
+# Chase cap and RFQ cap are placeholders; per-customer overrides live in config, not here.
+
+triggers:
+  line_stopper_unconfirmed: confirmation_chase   # line_stopper, no promised_date
+  line_stopper_confirmed_late: delivery_watch    # line_stopper, confirmed but arrival after Run-out Day
+  late_confirmation: confirmation_chase
+  shipment_delay: delivery_watch
+  price_diff: price_guard
+  qty_diff: quantity_guard
+  data_mismatch: data_check
+
+bundles:
+  confirmation_chase:
+    description: >
+      An Order Line has no Order Confirmation or the confirmation is late (typical Line Stopper
+      start). Read the line, Agreed Terms and supplier, check whether the need date is reachable,
+      email the known supplier, schedule a follow-up. Cannot change price or quantity, cannot
+      contact other suppliers, cannot commit.
+    state: [get_order_line, get_agreed_terms, get_supplier]
+    judgment: [check_deadline_risk]
+    action: [send_email, reply_email, escalate_to_human]
+    memory: [case_get, get_case_history, case_update, case_add_question, schedule_followup, cancel_followup, audit_note]
+    policy: {max_side_effect: external_send, commit: escalate, financial: human, max_chases_per_case: 2}
+
+  delivery_watch:
+    description: >
+      A Shipment slips or a promised date falls after the Part's Run-out Day. Compare new arrival
+      to stock and run-out; accept, ask for partial or faster delivery, or escalate. Cannot change
+      price or order, cannot contact other suppliers.
+    state: [get_order_line, get_shipments, get_run_out, get_stock, get_supplier]
+    judgment: [check_deadline_risk, compute_shortage_runway]
+    action: [send_email, reply_email, escalate_to_human]
+    memory: [case_get, case_update, case_add_question, schedule_followup, cancel_followup, audit_note]
+    policy: {max_side_effect: external_send, commit: escalate, financial: human, max_chases_per_case: 2}
+
+  price_guard:
+    description: >
+      An order or confirmation price differs from the Agreed Terms. Verify the difference, then
+      restate the Agreed Terms to the supplier, then escalate to a human for any accept or counter
+      (financial rule). Can read orders and terms, email the known supplier, escalate. Cannot place
+      orders or switch supplier.
+    state: [get_agreed_terms, get_order_line, get_price_history, get_supplier]
+    judgment: [check_price, evaluate_offer]
+    action: [draft_email, send_email, reply_email, escalate_to_human]
+    memory: [case_get, case_update, case_add_question, schedule_followup, cancel_followup, audit_note]
+    policy: {max_side_effect: external_send, commit: escalate, financial: human, max_chases_per_case: 2}
+
+  quantity_guard:
+    description: >
+      Confirmed or delivered quantity differs from the order. Compare ordered, confirmed, received
+      and minimum order; accept, ask for the rest, or escalate. Cannot change price, cannot contact
+      other suppliers.
+    state: [get_order_line, get_receipts, get_run_out, get_agreed_terms, get_supplier]
+    judgment: [check_quantity, evaluate_offer]
+    action: [send_email, reply_email, escalate_to_human]
+    memory: [case_get, case_update, case_add_question, schedule_followup, cancel_followup, audit_note]
+    policy: {max_side_effect: external_send, commit: escalate, financial: human, max_chases_per_case: 2}
+
+  supplier_fallback:
+    description: >
+      The supplier cannot deliver. Find known alternative suppliers, attach them to the case, send
+      them an RFQ with the original conditions, evaluate offers, escalate the choice. Only suppliers
+      in the supplier table. Placing an order or switching supplier is a commit: escalate_to_human.
+    state: [get_bom_and_plan, get_run_out, get_agreed_terms, list_known_suppliers, find_alternative_suppliers]
+    judgment: [evaluate_offer, compute_shortage_runway]
+    action: [send_rfq, escalate_to_human]
+    memory: [case_get, case_update, case_add_question, case_attach_candidates, case_set_candidate,
+             schedule_followup, cancel_followup, audit_note]
+    policy: {max_side_effect: external_send, commit: escalate, financial: human, max_rfqs_per_case: 5}
+
+  data_check:
+    description: >
+      Our systems disagree (order vs receipts vs stock, or a Conflict on one fact). Find which
+      Claim is right, write the finding to the case, escalate if a person must decide. Sends no
+      email to suppliers.
+    state: [get_order_line, get_receipts, get_stock, get_conflicts]
+    judgment: [check_quantity]
+    action: [escalate_to_human]
+    memory: [case_get, case_update, case_add_question, audit_note]
+    policy: {max_side_effect: write, commit: escalate, financial: human}   # no external mail; escalate_to_human is an internal write

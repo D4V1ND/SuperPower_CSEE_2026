@@ -1,0 +1,40 @@
+# Customer config "acme" (synthetic). Tolerances only decide when a difference is DETECTED
+# and flagged. There are NO numeric auto-accept limits: anything financial goes to a human.
+customer: acme
+
+deadline: {buffer_workdays: 3, late_grace_days: 2}
+quantity: {tolerance_pct: 5, tolerance_abs_units: 0, tolerance_mode: either}
+price:
+  tolerance_pct: 2
+  tolerance_abs: {EUR: 0.01}
+  fx: {USD_EUR: 0.92}
+runway: {critical_days: 5, short_days: 10, watch_days: 20, max_stock_age_days: 3}
+offer:
+  time: {tolerance_days: 3}
+  price: {tolerance_pct_alt: 15}
+  negotiable: [price, time]
+  counter_other_supplier: false
+  valid_until_warn_days: 2
+  weights: {time: 0.5, quantity: 0.2, price: 0.3}
+
+# A reply "confirms" only if price and quantity match exactly; only the date has a tolerance.
+confirm_tolerance: {date_days: 0}
+
+caps:
+  max_chases_per_case: 2
+  max_rfqs_per_case: 5
+  min_gap_hours_per_supplier: 4
+
+mail:
+  sender: ${MAIL_SENDER}        # placeholder, resolved from env MAIL_SENDER
+  transport: dry_run            # dry_run | portal | smtp_imap
+  dry_run: true
+
+registered_senders: ["${MAIL_SENDER}"]   # addresses registered in the portal
+followup: {after_hours: [24, 24], max_attempts: 2}
+classification: {min_confidence: 0.7}
+approval: {default_owner: senior_buyer}
+
+business_hours:
+  default: {tz: "Europe/Berlin", days: [Mon, Tue, Wed, Thu, Fri], from: "08:00", to: "17:00"}
+  per_supplier: {}
