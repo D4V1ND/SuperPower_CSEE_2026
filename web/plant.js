@@ -4,7 +4,7 @@
 // panel on the right shows that location's overview. Esc or the close button flies back out.
 import * as THREE from "three";
 import { routeGlobe, latLon } from "../globes/globes.js";
-import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink } from "./app.js";
+import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink, setDash } from "./app.js";
 
 const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e6dcee", none: "#6f6779" }; // same values as style.css
 const ACCENT = "#ffcda7", SHIP = "#c9b3ff", PORT = "#aaa2b3";
@@ -306,8 +306,19 @@ dossier.addEventListener("click", (e) => {
 });
 document.getElementById("places-list").addEventListener("click", (e) => {
   const t = e.target.closest("[data-fly]");
-  if (t) focus(t.dataset.fly);
+  if (!t) return;
+  setDash(false);   // the dashboard turns back into the globe, which flies to the place as it grows
+  focus(t.dataset.fly);
 });
+
+// the dashboard takes the globe into its rail: leave any zoomed-in place first and give it a spin on the way
+export function enterDash() {
+  if (!g) return;
+  if (focusKey) unfocus();
+  setHover(null);
+  g.kick?.(5);
+}
+export function leaveDash() { g?.kick?.(-4); }
 document.getElementById("place-search").addEventListener("input", () => renderPlaces());
 
 // ---- draw -----------------------------------------------------------------------------------
@@ -383,8 +394,10 @@ function draw() {
 
   const moving = data.shipments.filter((s) => !s.arrived).length;
   const stoppers = parts.reduce((n, p) => n + p.line_stoppers.length, 0);
-  document.getElementById("globe-head").innerHTML = `<span><b>${moving}</b> on the way</span><span class="${stoppers ? "risk-high" : ""}"><b>${stoppers}</b> Line Stoppers</span>
+  const head = document.getElementById("globe-head");
+  head.innerHTML = `<span><b>${moving}</b> on the way</span><span class="${stoppers ? "risk-high" : ""}"><b>${stoppers}</b> Line Stoppers</span>
     <span><b>${data.suppliers.length}</b> Suppliers${sups.length < data.suppliers.length ? ` <span class="muted">(${sups.length} on the map)</span>` : ""}</span>`;
+  document.getElementById("slot-cap").innerHTML = head.innerHTML;
   renderPlaces();
   renderParts({ parts, hint: data.partsHint });
   if (focusKey && byKey.has(focusKey)) focus(focusKey, false); else if (focusKey) unfocus(); else applyFocus();
