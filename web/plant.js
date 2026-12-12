@@ -125,9 +125,8 @@ function init() {
   g = routeGlobe(el, { spin: 0.05, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [], palette: PALETTE }); // our own markers and lanes, not the demo ones
   g.zoomOnWheel = true;
   g.keepSpinWhenZoomed = true;   // the globe keeps turning; only a focused location holds it still
-  // first open: one full turn, fast at first, that settles into the idle spin
-  let intro = matchMedia("(prefers-reduced-motion: reduce)").matches ? null : { t: 0, turned: 0 };
-  g.canvas.addEventListener("pointerdown", () => (intro = null), { once: true });
+  spinOnce();   // first open
+  g.canvas.addEventListener("pointerdown", () => (intro = null));   // grabbing the globe ends the spin at once
   g.onFrame((dt) => {
     if (!intro) return;
     intro.t = Math.min(1, intro.t + dt / 2.6);
@@ -408,7 +407,12 @@ export function enterDash() {
   setTimeout(() => { if (document.body.classList.contains("dashing")) g.resetView?.(); }, 900);   // out of sight by then: back to the default view
 }
 export function leaveDash() { g?.resetView?.(); }
-export function home() { if (focusKey) unfocus(); }
+// one full turn, fast at first, that settles into the idle spin: on first open and whenever the logo brings you home
+let intro = null;
+export function spinOnce() {
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches) intro = { t: 0, turned: 0 };
+}
+export function home() { if (focusKey) unfocus(); spinOnce(); }
 export const isZoomed = () => !!focusKey || !!g?.isZoomed?.();
 document.getElementById("place-search").addEventListener("input", () => renderPlaces());
 
