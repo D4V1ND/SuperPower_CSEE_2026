@@ -1,2 +1,11 @@
-openai
+openai-agents>=0.26
+openai>=1.100
+fastapi
+uvicorn
+pydantic>=2
+pypdf
 openpyxl
+python-multipart
+python-dotenv
+httpx
+pytest

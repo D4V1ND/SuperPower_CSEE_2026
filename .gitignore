@@ -5,3 +5,6 @@ slides/
 .env
 __pycache__/
 .venv/
+# Local agent state
+*.db
+.pytest_cache/

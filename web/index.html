@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SuperPower</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+  </script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo" aria-hidden="true"></span>SuperPower<span class="customer">Acme</span></div>
+    <nav class="views" role="tablist">
+      <button data-tab="detail" class="view active" role="tab">Cases</button>
+      <button data-tab="plant" class="view" role="tab">Plant</button>
+    </nav>
+    <div id="ticker" class="ticker" title="Latest agent activity"></div>
+    <div class="actions">
+      <button id="sync" class="btn">Sync data</button>
+      <button id="run" class="btn primary">Run cycle</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="board" aria-label="Case board">
+      <div id="attention" class="attention"></div>
+      <div class="board-head">
+        <span id="board-title" class="board-title">Active cases</span>
+        <button id="filter" class="filter" hidden title="Clear supplier filter"></button>
+        <span class="keys"><kbd>j</kbd><kbd>k</kbd> move <kbd>↵</kbd> open</span>
+      </div>
+      <div class="cols" aria-hidden="true">
+        <span class="r">#</span><span>Reason</span><span>Supplier</span><span>Part</span>
+        <span class="r">Cover</span><span>Tries</span><span>Next action</span><span>State</span>
+      </div>
+      <div id="cases" class="cases" tabindex="0"></div>
+    </section>
+
+    <section class="side">
+      <div id="detail" class="pane"></div>
+      <div id="plant" class="pane plant" hidden>
+        <div id="globe" class="globe">
+          <div id="globe-head" class="globe-head"></div>
+          <div class="legend">
+            <span><i class="dot high"></i>Cover &lt; 5 days</span>
+            <span><i class="dot medium"></i>&lt; 10 days</span>
+            <span><i class="dot low"></i>Open cases</span>
+            <span><i class="dot none"></i>None</span>
+          </div>
+          <div id="plant-empty" class="empty overlay" hidden></div>
+        </div>
+        <aside class="stock">
+          <div class="sec-head">Stock by Part</div><div class="rail-sub">Days of cover at today's Stock. The tick marks safety stock; the badge counts open cases.</div>
+          <div id="stock"></div>
+        </aside>
+      </div>
+    </section>
+  </main>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
