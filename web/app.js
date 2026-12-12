@@ -207,15 +207,48 @@ function ask(c, s) {
   }[c.trigger_type] || "";
 }
 
-function traceLine(e) {
-  if (e.kind === "say") return { k: "Agent said", d: esc(e.note) };
-  const bits = [];
-  if (e.state_before !== e.state_after && e.state_after) bits.push(`${esc(STATE[e.state_before] || e.state_before || "new")} → ${esc(STATE[e.state_after] || e.state_after)}`);
-  if (e.decision && !["transition", "allowed"].includes(e.decision)) bits.push(esc(label(e.decision)));
-  if (e.note) bits.push(`“${esc(e.note)}”`);
-  if (e.error) bits.push(`<span class="err">${esc(e.error)}</span>`);
-  bits.push(`<span class="who">${esc(e.actor)}</span>`);
-  return { k: sentence(e.tool || "event"), d: bits.join(" · ") };
+// the trace a person reads: plain words, one row per action, lookups grouped, the gate's routine pre-checks left out
+const TOOL_WORDS = { case_open: "Opened the case", case_append_inbound: "Reply received", send_email: "Sent email", reply_email: "Replied",
+  send_rfq: "Asked for a quote", schedule_followup: "Scheduled a follow-up", cancel_followup: "Cancelled the follow-up",
+  audit_note: "Note", review: "Review", escalate_to_human: "Handed to a person", case_update: "Updated the case",
+  runner: "Runner", auto_run: "Auto-run", colleague_answer: "Colleague answered", ask_colleague: "Asked a colleague",
+  decide: "Decision", draft_email: "Drafted email", followup_tick: "Follow-up due" };
+const LOOKUP = /^(get_|list_|check_|compute_|evaluate_|find_)|^case_get$|^audit_log_read$|^get_case_history$/;
+function whoSaid(actor = "") {
+  if (actor.startsWith("agent:")) return `Agent · ${sentence(actor.slice(6).split("+").map(label).join(" + "))}`;
+  if (actor.startsWith("human:")) return actor === "human:buyer" ? "You" : actor.slice(6);
+  return { mail_poller: "Inbox", review: "Review", scheduler: "Scheduler" }[actor] || (actor.split(":")[0] === "system" ? "System" : sentence(actor));
+}
+function noteText(n) {
+  if (!n) return "";
+  if (/^inbound </.test(n)) return "";                    // a raw Message-ID says nothing to a person
+  return n.length > 220 ? n.slice(0, 217) + "…" : n;
+}
+function traceRows(trace) {
+  const rows = [];
+  for (const e of trace) {
+    if (e.kind === "say") { rows.push({ ts: e.ts, k: "Agent said", d: [esc(e.note)], who: whoSaid(e.actor), cls: "tr-say" }); continue; }
+    if (/^allowed:/.test(e.decision || "") && !e.error) continue;   // the gate's pre-check; the call itself follows
+    const tool = e.tool || "event", last = rows[rows.length - 1];
+    const near = last && Math.abs(Date.parse(e.ts) - Date.parse(last.ts)) < 15000 && last.actor === e.actor;
+    if (LOOKUP.test(tool) && !e.error) {
+      const what = label(tool.replace(/^(get_|list_|check_|compute_|evaluate_|find_)/, "").replace(/^case_get$/, "case"));
+      if (near && last.lookup) { if (!last.what.includes(what)) last.what.push(what); continue; }
+      rows.push({ ts: e.ts, actor: e.actor, lookup: true, what: [what], who: whoSaid(e.actor) }); continue;
+    }
+    const bits = [];
+    if (e.state_before !== e.state_after && e.state_after) bits.push(`${esc(STATE[e.state_before] || e.state_before || "new")} → <b>${esc(STATE[e.state_after] || e.state_after)}</b>`);
+    if (e.decision && !["transition", "allowed", "error"].includes(e.decision)) bits.push(esc(e.decision.length > 40 ? e.decision : label(e.decision)));
+    const n = noteText(e.note); if (n) bits.push(`“${esc(n)}”`);
+    if (e.error) bits.push(`<span class="err">${esc(label(e.error))}</span>`);
+    if (near && last.tool === tool && !last.err && !e.error) {   // the same action logged twice: keep one row with what is new
+      for (const b of bits) if (!last.d.includes(b)) last.d.push(b);
+      continue;
+    }
+    rows.push({ ts: e.ts, actor: e.actor, tool, k: TOOL_WORDS[tool] || sentence(label(tool)), d: bits, who: whoSaid(e.actor),
+      err: !!e.error, cls: `${e.actor?.startsWith("human") ? "tr-human" : ""} ${e.error ? "tr-err" : ""}` });
+  }
+  return rows.map((r) => r.lookup ? { ...r, k: "Looked up", d: [esc(r.what.join(", "))], cls: "tr-look" } : r);
 }
 
 function detailSkeleton() {
@@ -325,10 +358,9 @@ function renderDetail(d) {
     ${candidates.length ? section("Other Suppliers", candidates.length, `<table class="ev"><tbody>${candidates.map((x) => `<tr>
       <td class="k">${esc(x.supplier_id)}</td><td class="v">${esc(label(x.status))}</td><td>${x.offer ? esc(JSON.stringify(x.offer)) : ""}</td></tr>`).join("")}</tbody></table>`) : ""}
 
-    ${section("Agent trace", trace.length, trace.length ? `<ol class="trace">${trace.map((e) => {
-      const t = traceLine(e);
-      return `<li class="tr-${esc(e.kind)} ${e.actor?.startsWith("human") ? "tr-human" : ""} ${e.error ? "tr-err" : ""}"><span class="t">${fmtTime(e.ts)}</span><span class="k">${esc(t.k)}</span><span class="d">${t.d}</span></li>`;
-    }).join("")}</ol>` : empty("The agent has not worked on this case yet."))}
+    ${(() => { const rows = traceRows(trace); return section("Agent trace", rows.length, rows.length ? `<ol class="trace">${rows.map((r) =>
+      `<li class="${r.cls || ""}"><span class="t">${fmtTime(r.ts)}</span><span class="k">${esc(r.k)}</span><span class="d">${r.d.join(" · ")}${r.d.length ? " · " : ""}<span class="who">${esc(r.who)}</span></span></li>`).join("")}</ol>`
+      : empty("The agent has not worked on this case yet.")); })()}
   </div>`;
   ui.justSent = ui.fresh = false;
 }
@@ -577,16 +609,6 @@ function needCard(n) {
     <footer>${foot}<button class="btn ghost" data-do="open">Open case</button></footer></article>`;
 }
 
-function updateLine(u) {
-  const who = String(u.actor || "").startsWith("agent") ? "Agent" : String(u.actor || "").split(":")[0] === "system" ? "System" : "You";
-  const what = [u.supplier_name, u.part_name].filter(Boolean).join(" / ");
-  if (u.kind === "say") return `<li class="say" ${u.case_id ? `data-case="${esc(u.case_id)}"` : ""}><time>${ago(u.ts)}</time><div><b>Agent</b>${what ? `<small>${esc(what)}</small>` : ""}<p>${esc(clamp(u.text, 220))}</p></div></li>`;
-  const act = sentence(u.tool || u.decision || "update");
-  const to = u.state_after ? ` → ${esc(STATE[u.state_after] || label(u.state_after))}` : "";
-  return `<li class="act ${u.error ? "bad" : ""}" ${u.case_id ? `data-case="${esc(u.case_id)}"` : ""}><time>${ago(u.ts)}</time>
-    <div><b>${esc(act)}</b><small>${esc(who)}${what ? ` · ${esc(what)}` : u.case_id ? ` · ${esc(u.case_id)}` : ""}${to}</small>${u.error ? `<p class="err">${esc(u.error)}</p>` : ""}</div></li>`;
-}
-
 function renderInbox() {
   const n = inbox.needs.length;
   const typing = [...document.querySelectorAll("#needs input")].some((i) => i.value || i === document.activeElement);   // never wipe an answer being typed
@@ -598,9 +620,6 @@ function renderInbox() {
   const pill = $("#needs-pill");
   pill.hidden = !n;
   pill.textContent = `${n} need${n === 1 ? "s" : ""} you`;
-  $("#feed").innerHTML = inbox.updates.length ? inbox.updates.map(updateLine).join("")
-    : `<li class="empty-feed">No agent activity yet. Run a cycle to start.</li>`;
-  $("#agent-state").textContent = inbox.updates[0] ? `Last action ${ago(inbox.updates[0].ts)}` : "Idle";
 }
 
 $("#needs").addEventListener("click", async (e) => {
@@ -625,7 +644,6 @@ $("#needs").addEventListener("submit", async (e) => {
     { method: "POST", body: JSON.stringify({ answer }) }));
   if (ok) { toast("Answer saved. Run the agent to act on it."); await refresh(); }
 });
-$("#feed").addEventListener("click", (e) => { const li = e.target.closest("[data-case]"); if (li) openCase(li.dataset.case); });
 
 const plant = () => import("./plant.js");
 

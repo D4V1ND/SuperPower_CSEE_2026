@@ -846,7 +846,7 @@ def plant():
                                        [(o, x["part_id"]) for o, _ in pairs for x in open_cases if x["order_number"] == o])})
     return {
         "today": t,
-        "plant": {"name": site.get("name"), "city": site.get("city"), "lat": _float(site["lat"]), "lon": _float(site["lon"]),
+        "plant": {"name": site.get("name"), "city": site.get("city"), "country": site.get("country"), "lat": _float(site["lat"]), "lon": _float(site["lon"]),
                   "src": {"file": site["_file"], "row": site["_row"]}} if site else None,
         "suppliers": out_sup,
         "shipments": out_ship,

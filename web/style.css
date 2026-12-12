@@ -29,9 +29,9 @@ body { overflow: hidden; color: var(--text); font: 500 15px/1.5 var(--sans); -we
   background: radial-gradient(90% 70% at 50% 45%, var(--bg) 0%, transparent 70%), linear-gradient(160deg, var(--hero) 0%, var(--bg) 55%, var(--hero) 100%) fixed; }
 h1, h2, h3, .brand, .gh-title { font-family: var(--display); color: var(--head); }
 /* small-caps section label with the sage bullet, like the site's "• ABOUT" */
-.group-head, .sec-head, .dsec h3, .agent-head h2 { font-family: var(--display); color: var(--dim); font-size: 13px !important; font-weight: 600 !important;
+.group-head, .sec-head, .dsec h3 { font-family: var(--display); color: var(--dim); font-size: 13px !important; font-weight: 600 !important;
   letter-spacing: .15em !important; text-transform: uppercase; }
-.group-head::before, .sec-head::before, .dsec h3 > :first-child::before, .agent-head h2::before { content: ""; display: inline-block; width: 6px; height: 6px;
+.group-head::before, .sec-head::before, .dsec h3 > :first-child::before { content: ""; display: inline-block; width: 6px; height: 6px;
   margin-right: 10px; border-radius: 50%; background: var(--sage); vertical-align: 2px; }
 button { font: inherit; color: inherit; }
 .muted { color: var(--dim); font-weight: 400; }
@@ -239,15 +239,17 @@ table.ev { width: 100%; border-collapse: collapse; font-size: 14.5px; font-varia
 a.src { display: block; color: var(--accent); font: 12.5px/1.6 var(--mono); text-decoration: none; overflow-wrap: anywhere; }
 a.src:hover { text-decoration: underline; }
 .trace { list-style: none; margin: 0; padding: 0 0 0 3px; }
-.trace li { position: relative; display: grid; grid-template-columns: 92px 108px 1fr; gap: 12px; padding: 6px 0 6px 20px; font-size: 14.5px; }
+.trace li { position: relative; display: grid; grid-template-columns: 108px 168px minmax(0, 1fr); gap: 14px; padding: 7px 0 7px 20px; font-size: 14.5px; }
 .trace li::before { content: ""; position: absolute; left: 0; top: 12px; width: 7px; height: 7px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--faint); }
 .trace li::after { content: ""; position: absolute; left: 3px; top: 23px; bottom: -9px; width: 1px; background: var(--line-2); }
 .trace li:last-child::after { display: none; }
 .trace .t { color: var(--faint); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.trace .k { white-space: nowrap; }
+.trace .k { min-width: 0; font-weight: 600; color: var(--text); }   /* wraps instead of running into the next column */
 .trace .d { min-width: 0; color: var(--dim); overflow-wrap: anywhere; }
 .trace .err { color: var(--high); }
-.trace .who { color: var(--faint); font: 12.5px var(--mono); }
+.trace .who { color: var(--faint); font-size: 13px; white-space: nowrap; }
+.trace .d b { color: var(--text); font-weight: 600; }
+.trace .tr-look .d { color: var(--faint); }
 .trace li.tr-say::before { background: var(--sage); box-shadow: none; }
 .trace li.tr-say .d { color: var(--text); }
 .trace li.tr-human::before { background: var(--medium); box-shadow: none; }
@@ -263,6 +265,12 @@ a.src:hover { text-decoration: underline; }
 .overlay b { color: var(--head); font-size: 17px; font-weight: 500; letter-spacing: -.015em; }
 body.drawer-open #plant-empty { left: min(652px, 100vw); padding: 0 32px; }   /* beside the sidebar, not under it */
 #plant-empty span { max-width: 560px; line-height: 1.55; } #plant-empty a { color: var(--brand); font-weight: 600; } #plant-empty .btn { margin-top: 10px; }
+/* country and continent names written on the globe: quiet small caps under the markers and their labels */
+.geo { position: absolute; left: 0; top: 0; z-index: 0; width: max-content; pointer-events: none; text-transform: uppercase; white-space: nowrap;
+  font-family: var(--display); color: rgba(31,42,36,.8); text-shadow: 0 0 3px var(--bg), 0 0 6px var(--bg), 0 0 10px var(--bg); transition: opacity 200ms var(--ease-out); }
+.geo.continent { font-size: 13.5px; font-weight: 700; letter-spacing: .42em; color: rgba(31,42,36,.55); }
+.geo.country { font-size: 12px; font-weight: 700; letter-spacing: .2em; }
+body.dashing .geo, body.zoomed .geo.continent { opacity: 0; }
 .glabel { position: absolute; left: 0; top: 0; width: max-content; margin: 0; padding: 0 9px; border: 1px solid var(--line); border-radius: 999px;
   background: var(--card); box-shadow: 0 2px 8px rgba(0,0,0,.08); color: var(--text); font-size: 12.5px; font-weight: 600; line-height: 20px; white-space: nowrap; cursor: pointer;
   transition: background 160ms, border-color 160ms; }
@@ -392,20 +400,8 @@ body.dashing .dash-main { opacity: 1; transform: none; transition: opacity 360ms
 @media (max-width: 1000px) { .places-grid { grid-template-columns: 1fr; } }
 
 /* overview: what needs you on the left, what the agent did on the right, divided by a line, not boxed */
-.overview.pane { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 0; padding: 0; overflow: hidden; }
+.overview.pane { display: block; padding: 0; overflow-y: auto; }
 .ov-needs { min-height: 0; overflow-y: auto; padding: 20px 32px 40px 36px; }
-.ov-feed { display: flex; flex-direction: column; min-height: 0; padding: 20px 0 0; border-left: 1px solid var(--line); }
-.agent-head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 20px 10px; }
-.agent-head h2 { margin: 0; } .agent-head .muted { font-size: 13px; }
-.feed { flex: 1; min-height: 0; margin: 0; padding: 0 10px 24px; overflow-y: auto; list-style: none; scrollbar-width: thin; scrollbar-color: rgba(120,100,60,.2) transparent; }
-.feed li { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 8px; padding: 9px 10px; border-radius: 12px; cursor: pointer; transition: background 140ms var(--ease-out); }
-.feed li:hover { background: rgba(120,100,60,.05); }
-.feed time { padding-top: 2px; color: var(--faint); font: 12px/1.4 var(--mono); }
-.feed b { display: block; font-size: 14.5px; font-weight: 600; }
-.feed small { display: block; color: var(--faint); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.feed p { margin: 3px 0 0; color: var(--dim); font-size: 14px; line-height: 1.45; }
-.feed .say b { color: var(--accent); } .feed .bad b { color: var(--high); } .feed .err { color: var(--high); }
-.feed .empty-feed { display: block; color: var(--faint); cursor: default; } .feed .empty-feed:hover { background: none; }
 
 /* needs you */
 .needs { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; align-items: start; }
@@ -489,7 +485,6 @@ body.zoomed .legend { pointer-events: none; }
   .globe-head { display: none; }
   .top { grid-template-columns: 1fr auto; } .top-c { display: none; }
   .dash { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } .dnav { flex-direction: row; overflow-x: auto; padding: 8px var(--gutter); border-right: 0; border-bottom: 1px solid var(--line); } .view { flex: none; gap: 8px; }
-  .overview.pane { grid-template-columns: 1fr; overflow-y: auto; } .ov-feed { border-left: 0; border-top: 1px solid var(--line); }
   .dossier { left: 16px; width: auto; top: auto; bottom: 16px; max-height: 58vh; }
   .brand .customer { display: none; }
 }
