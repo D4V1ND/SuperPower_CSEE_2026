@@ -131,6 +131,8 @@ uv venv && uv pip install -r requirements.txt
 python -m data_factory.sync && python -m data_factory.pipeline && python -m data_factory.radar   # build data/claims.sqlite
 python -m agent_factory.runner --limit 5                  # one chase cycle
 uvicorn app.main:app                                      # UI on http://localhost:8000
+python e2e.py --offline                                   # whole chain on a made-up Customer, prints a transcript
+python e2e.py --live                                      # same on real data with the OpenAI API (dry-run mail; --send for SMTP)
 ```
 
 The Acme data lives in `data/` and is git-ignored. Lio's rules: use it only for this hackathon and never share it outside the team.

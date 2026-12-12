@@ -117,6 +117,13 @@ def test_detect_opens_the_right_cases_once(tm):
     assert tm.case_db.execute('SELECT COUNT(*) FROM "case"').fetchone()[0] == 4
 
 
+def test_a_conflict_on_a_line_stopper_does_not_mute_the_chase(tm):
+    """An Order Confirmation that disagrees with the ERP is the usual case; data_check (no mail) must not join in."""
+    tm.claims_db.execute("update order_state set has_conflict=1 where order_number in ('PO-100', 'PO-090')")
+    cases = {c["order_number"]: c for c in detect.detect(tm)}
+    assert cases["PO-100"]["bundle"] == "delivery_watch" and "send_email" in tm.get_bundle("delivery_watch").names()
+
+
 def test_chase_priority_puts_line_stoppers_first_then_run_out_day(tm):
     detect.detect(tm)
     cases = [cs.case_dict(r) for r in tm.case_db.execute('SELECT * FROM "case"')]

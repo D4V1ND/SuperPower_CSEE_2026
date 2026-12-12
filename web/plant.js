@@ -4,10 +4,12 @@
 // panel on the right shows that location's overview. Esc or the close button flies back out.
 import * as THREE from "three";
 import { routeGlobe, latLon } from "../globes/globes.js";
-import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink, setDash } from "./app.js";
+import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink, setDash, showTab } from "./app.js";
 
-const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e6dcee", none: "#6f6779" }; // same values as style.css
-const ACCENT = "#ffcda7", SHIP = "#c9b3ff", PORT = "#aaa2b3";
+const RISK = { high: "#c0503f", medium: "#b7791f", low: "#8a948f", none: "#bdb6a8" }; // same values as style.css
+const ACCENT = "#5e9a82", SHIP = "#2f4a3e", PORT = "#6b7176", INK = "#1f2a24";
+// light globe for the cream page: warm paper ocean, deep-green land dots, soft sage rim and halo
+const PALETTE = { ocean: "#f3efe5", rim: "#cfe0d6", halo: "#a9cbbd", land: ["#2d3436", "#1f2a24"], landAlpha: 0.5 };
 const ZOOM = { plant: 2.1, supplier: 2.3, port: 2.7, ship: 2.7 };
 const RISK_TEXT = { high: "Line Stopper", medium: "Runs out within 14 days", low: "Run-out later" };
 const TRIGGER = { line_stopper: "Line Stopper", late_confirmation: "No confirmation", shipment_delay: "Shipment late",
@@ -24,6 +26,7 @@ const chipLevel = (d) => d.open_cases ? (d.risk === "none" ? "low" : d.risk) : "
 const el = document.getElementById("globe");
 const dossier = document.getElementById("dossier");
 let g, layer, ring, hoverRing, tip;
+let shipSprites = [];   // [material, base size] for the Shipment badges and glyphs, scaled with the zoom
 let data = null, parts = [], places = [], byKey = new Map(), legs = [], labels = [], related = new Map();
 let hover = null, focusKey = null;
 
@@ -50,6 +53,12 @@ const MODE_ICON = Object.fromEntries(Object.entries(MODE_SHAPE).map(([m, { box: 
 })]));
 document.querySelector(".legend")?.insertAdjacentHTML("beforeend", Object.entries(MODE_SHAPE).map(([m, { box: [w, h], d }]) =>
   `<span><svg viewBox="0 0 ${w} ${h}" width="15" height="13" fill="${SHIP}" style="vertical-align:-2px;margin-right:5px"><path d="${d}"/></svg>By ${m}</span>`).join(""));
+// a Shipment is a small cream badge with a fine ink ring; its mode glyph sits on top, tinted by risk
+const badgeTex = sprite((x) => {
+  x.shadowColor = "rgba(31,42,36,.22)"; x.shadowBlur = 8; x.shadowOffsetY = 2;
+  x.fillStyle = "#fdfbf6"; x.beginPath(); x.arc(48, 48, 34, 0, Math.PI * 2); x.fill();
+  x.shadowColor = "transparent"; x.strokeStyle = "rgba(31,42,36,.28)"; x.lineWidth = 3; x.stroke();
+});
 const ringTex = sprite((x) => { x.strokeStyle = "#fff"; x.lineWidth = 6; x.beginPath(); x.arc(48, 48, 40, 0, Math.PI * 2); x.stroke(); });
 
 function points(list, size, map = disc, extra = {}) {
@@ -61,6 +70,22 @@ function points(list, size, map = disc, extra = {}) {
 }
 const marker = (color) => new THREE.Sprite(new THREE.SpriteMaterial({ map: ringTex, color, transparent: true, depthTest: false, depthWrite: false }));
 
+// where a Shipment is now: on its own lane, as far along as today sits between departure and arrival
+function onLane(chain, etd, eta, today) {
+  const t0 = Date.parse(etd), t1 = Date.parse(eta), now = Date.parse(today);
+  if (chain.length < 2 || !(t1 > t0) || Number.isNaN(now)) return null;
+  const t = Math.min(1, Math.max(0, (now - t0) / (t1 - t0)));
+  const pts = chain.slice(1).flatMap((b, i) => arcPoints(chain[i], b).slice(i ? 1 : 0));
+  const run = [0];
+  for (let i = 1; i < pts.length; i++) run.push(run[i - 1] + pts[i].distanceTo(pts[i - 1]));
+  const want = t * run[run.length - 1];
+  const i = Math.max(1, run.findIndex((d) => d >= want));
+  const f = (want - run[i - 1]) / ((run[i] - run[i - 1]) || 1);
+  const v = pts[i - 1].clone().lerp(pts[i], f);
+  const r = v.length(), phi = Math.atan2(v.z, -v.x);
+  return { pos: v, lat: Math.asin(v.y / r) * 180 / Math.PI, lon: ((phi * 180 / Math.PI + 360) % 360) - 180 };
+}
+
 // great circle lifted off the surface, same profile as routeGlobe's lanes
 function arcPoints(a, b, lift = 0) {
   const A = latLon(a.lat, a.lon), B = latLon(b.lat, b.lon), ang = A.angleTo(B), n = Math.max(8, Math.round(ang * 60));
@@ -69,12 +94,14 @@ function arcPoints(a, b, lift = 0) {
     return A.clone().lerp(B, s).normalize().multiplyScalar(1.004 + Math.sin(Math.PI * s) * (0.02 + ang * (0.11 + lift)));
   });
 }
-const line = (pts, color, opacity) => new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
-  new THREE.LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
+// a lane is a thin tube: WebGL draws plain lines 1 px wide whatever you ask, too faint on a light globe
+const line = (pts, color, opacity, radius = 0.0024) => new THREE.Mesh(
+  new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), Math.max(16, pts.length * 2), radius, 6, false),
+  new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
 
 // ---- globe ----------------------------------------------------------------------------------
 function init() {
-  g = routeGlobe(el, { spin: 0.012, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [] }); // our own markers and lanes, not the demo ones
+  g = routeGlobe(el, { spin: 0.012, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [], palette: PALETTE }); // our own markers and lanes, not the demo ones
   g.zoomOnWheel = true;
   el.prepend(g.canvas);
   tip = document.createElement("div");
@@ -95,6 +122,8 @@ function init() {
   g.onFrame((dt, time) => {
     const pulse = 1 + 0.12 * Math.sin(time * 3.2);
     if (ring?.visible) ring.scale.setScalar(ring.userData.size * pulse);
+    const grow = Math.min(2.4, (g.zoomLevel?.() ?? 1) ** 0.75);   // zoomed in, Shipments grow with the map, a bit slower
+    for (const [m, base] of shipSprites) m.size = base * grow;
     placeLabels();
   });
 }
@@ -147,6 +176,7 @@ function setHover(p, mx = 0, my = 0) {
   g.canvas.style.cursor = p ? "pointer" : "grab";
   tip.hidden = !p;
   if (hoverRing) hoverRing.visible = !!p && p.key !== focusKey;
+  if (!focusKey) lightLanes(p?.key);
   if (!p) return;
   hoverRing.position.copy(p.pos);
   tip.innerHTML = tipHtml(p);
@@ -231,13 +261,21 @@ function unfocus() {
   document.querySelectorAll(".place.on").forEach((b) => b.classList.remove("on"));
 }
 
+// the lanes of the hovered or focused location come forward in full colour, the rest step back
+function lightLanes(key) {
+  for (const l of legs) {
+    const on = key && l.keys.has(key);
+    l.obj.material.opacity = !key ? l.base : on ? 0.95 : 0.07;
+    l.obj.material.color.set(on ? l.hot : l.color);
+    l.obj.renderOrder = on ? 1 : 0;
+  }
+}
+
 // lanes and labels that do not belong to the focused location step back
 function applyFocus() {
   const rel = focusKey ? related.get(focusKey) || new Set() : null;
-  for (const l of legs) {
-    const on = !focusKey || l.keys.has(focusKey);
-    l.obj.material.opacity = focusKey ? (on ? 0.8 : 0.05) : l.base;
-  }
+  lightLanes(focusKey || hover?.key);
+
   for (const l of labels) l.show = focusKey ? l.key === focusKey || rel.has(l.key) || l.kind === "plant" : l.kind !== "port";
   document.querySelector(".legend")?.classList.toggle("dim", !!focusKey);
 }
@@ -332,6 +370,8 @@ export function enterDash() {
   g.kick?.(5);
 }
 export function leaveDash() { g?.kick?.(-4); }
+export function home() { if (focusKey) unfocus(); }
+export const isZoomed = () => !!focusKey || !!g?.isZoomed?.();
 document.getElementById("place-search").addEventListener("input", () => renderPlaces());
 
 // ---- draw -----------------------------------------------------------------------------------
@@ -341,10 +381,10 @@ function draw() {
     layer.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); });
   }
   labels.forEach((l) => l.el.remove());
-  layer = new THREE.Group(); places = []; byKey = new Map(); legs = []; labels = []; related = new Map();
+  layer = new THREE.Group(); places = []; byKey = new Map(); legs = []; labels = []; related = new Map(); shipSprites = [];
   g.globe.add(layer);
   ring = marker(ACCENT); ring.visible = false; ring.scale.setScalar(0.06); ring.renderOrder = 5;
-  hoverRing = marker("#ffffff"); hoverRing.visible = false; hoverRing.scale.setScalar(0.045); hoverRing.material.opacity = 0.7; hoverRing.renderOrder = 5;
+  hoverRing = marker(INK); hoverRing.visible = false; hoverRing.scale.setScalar(0.045); hoverRing.material.opacity = 0.7; hoverRing.renderOrder = 5;
   layer.add(ring, hoverRing);
 
   const add = (kind, id, lat, lon, color, d, alt = 1.006) => {
@@ -360,16 +400,27 @@ function draw() {
   const pp = plant && add("plant", "plant", plant.lat, plant.lon, ACCENT, plant, 1.007);
   const sp = Object.fromEntries(sups.map((s) => [s.supplier_id, add("supplier", s.supplier_id, s.lat, s.lon, RISK[s.open_cases ? s.risk : "none"], s)]));
   const ports = Object.fromEntries((data.ports || []).map((x) => [x.code, add("port", x.code, x.lat, x.lon, PORT, x, 1.004)]));
-  const ships = data.shipments.filter((s) => !s.arrived && s.last_lat != null && s.last_lon != null)
-    .map((s) => add("ship", s.shipment_id || s.reference, s.last_lat, s.last_lon, s.risk === "high" || s.risk === "medium" ? RISK[s.risk] : SHIP, s, 1.01));
+  const chainOf = (s) => {
+    const c = [sp[s.supplier_id], ports[s.origin], ...(s.via || []).map((code) => ports[code]), ports[s.destination], pp].filter(Boolean)
+      .filter((p, i, a) => i === 0 || (p.lat !== a[i - 1].lat || p.lon !== a[i - 1].lon));
+    if (c.length < 2 && sp[s.supplier_id] && pp) c.push(pp);
+    return c;
+  };
+  const ships = data.shipments.filter((s) => !s.arrived).map((s) => {
+    const chain = chainOf(s), from = chain.indexOf(ports[s.origin]);
+    const at = onLane(from >= 0 ? chain.slice(from) : chain, s.etd, s.eta, data.today);
+    const lat = at?.lat ?? s.last_lat, lon = at?.lon ?? s.last_lon;
+    if (lat == null || lon == null) return null;
+    const p = add("ship", s.shipment_id || s.reference, lat, lon, s.risk === "high" || s.risk === "medium" ? RISK[s.risk] : SHIP, s, 1.01);
+    if (at) p.pos = at.pos;   // exactly on the drawn lane, at its height
+    return p;
+  }).filter(Boolean);
 
   // lanes: Supplier -> origin port -> via -> destination port -> plant, one line per leg however many shipments share it
   const legMap = new Map();
   const link = (a, b) => { related.get(a)?.add(b) ?? related.set(a, new Set([b])); related.get(b)?.add(a) ?? related.set(b, new Set([a])); };
   for (const s of data.shipments) {
-    const chain = [sp[s.supplier_id], ports[s.origin], ...(s.via || []).map((c) => ports[c]), ports[s.destination], pp].filter(Boolean)
-      .filter((p, i, a) => i === 0 || (p.lat !== a[i - 1].lat || p.lon !== a[i - 1].lon));
-    if (chain.length < 2 && sp[s.supplier_id] && pp) chain.push(pp);
+    const chain = chainOf(s);
     const sh = byKey.get("h:" + (s.shipment_id || s.reference));
     const keys = [...chain.map((p) => p.key), ...(sh ? [sh.key] : [])];
     keys.forEach((k) => keys.forEach((k2) => k !== k2 && link(k, k2)));
@@ -381,19 +432,24 @@ function draw() {
     }
   }
   for (const leg of legMap.values()) {
-    const risk = worst(leg.risks), base = leg.arrived ? 0.1 : risk === "none" || risk === "low" ? 0.26 : 0.45;
-    const obj = line(arcPoints(leg.a, leg.b), risk === "none" ? SHIP : RISK[risk], base);
-    layer.add(obj); legs.push({ obj, keys: leg.keys, base });
+    const risk = worst(leg.risks), base = leg.arrived ? 0.16 : risk === "none" || risk === "low" ? 0.42 : 0.7;
+    const color = risk === "none" || risk === "low" ? SHIP : RISK[risk];
+    const obj = line(arcPoints(leg.a, leg.b), color, base);
+    layer.add(obj); legs.push({ obj, keys: leg.keys, base, color, hot: risk === "high" || risk === "medium" ? RISK[risk] : ACCENT });
   }
 
   layer.add(points(Object.values(ports).map((p) => ({ pos: p.pos, color: p.color })), 6));
-  for (const mode of new Set(ships.map((p) => p.data.mode)))  // plane, ship or truck per Shipment
-    layer.add(points(ships.filter((p) => p.data.mode === mode).map((p) => ({ pos: p.pos, color: p.color })),
-      MODE_ICON[mode] ? 22 : 8, MODE_ICON[mode] ?? disc));
+  const badges = points(ships.map((p) => ({ pos: p.pos, color: "#ffffff" })), 32, badgeTex);
+  badges.renderOrder = 2; layer.add(badges); shipSprites.push([badges.material, 32]);
+  for (const mode of new Set(ships.map((p) => p.data.mode))) {  // plane, ship or truck per Shipment
+    const glyphs = points(ships.filter((p) => p.data.mode === mode).map((p) => ({ pos: p.pos, color: p.color })),
+      MODE_ICON[mode] ? 17 : 8, MODE_ICON[mode] ?? disc);
+    glyphs.renderOrder = 3; layer.add(glyphs); shipSprites.push([glyphs.material, MODE_ICON[mode] ? 17 : 8]);
+  }
   layer.add(points(Object.values(sp).map((p) => ({ pos: p.pos, color: p.color })), 11));
   if (pp) {
-    layer.add(points([{ pos: pp.pos, color: ACCENT }], 26, glow, { blending: THREE.AdditiveBlending }));
-    layer.add(points([{ pos: pp.pos, color: "#ffffff" }], 7));
+    layer.add(points([{ pos: pp.pos, color: ACCENT }], 26, glow));   // normal blend: added light would vanish on cream
+    layer.add(points([{ pos: pp.pos, color: INK }], 7));
   }
 
   const addLabel = (p, html, cls) => {
@@ -451,8 +507,29 @@ function renderParts({ parts: list, hint }) {
   }).join("");
 }
 
+let noGlobe = null;  // why the globe cannot draw in this browser; then the sidebar is the app
+
+function globeUnavailable(why) {
+  noGlobe = why;
+  const empty = document.getElementById("plant-empty");
+  empty.hidden = false;
+  empty.innerHTML = `<b>This window cannot draw the globe</b>` +
+    `<span>It has no graphics acceleration: it is a test browser, or Chrome's hardware acceleration is off ` +
+    `(Settings, System). Open <a href="${location.href}" target="_blank" rel="noopener">${esc(location.host)}</a> ` +
+    `in your everyday Chrome. Cases and data work here from the sidebar.</span>` +
+    `<button type="button" class="btn" id="globe-retry">Try again</button>`;
+  empty.querySelector("#globe-retry").addEventListener("click", () => {
+    noGlobe = null; empty.hidden = true; show();
+  });
+  console.info(`globe: ${why}`);
+  showTab("cases");
+}
+
 export async function show() {
-  if (!g) init();
+  if (noGlobe) return;
+  if (!g) {
+    try { init(); } catch (e) { globeUnavailable(e.message); return; }
+  }
   try {
     const [p, pt] = await Promise.all([api("/api/plant"), api("/api/parts")]);
     data = p; parts = pt.parts || []; data.partsHint = pt.hint;

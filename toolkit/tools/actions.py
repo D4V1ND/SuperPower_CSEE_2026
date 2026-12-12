@@ -70,10 +70,10 @@ class RfqConditions(BaseModel):
 T: dict[str, dict[str, tuple[str, str]]] = {
     "late_confirmation": {
         "en": ("Order {order_ref}: confirmation missing",
-               "We have not received your order confirmation for {part_id}, quantity {qty}, requested for {need_date}. "
+               "We have not received your order confirmation for {part_id}, quantity {qty}, requested for {requested_date}. "
                "Please confirm quantity, price and delivery date by {deadline}."),
         "de": ("Bestellung {order_ref}: Auftragsbestätigung fehlt",
-               "Uns liegt noch keine Auftragsbestätigung für {part_id}, Menge {qty}, gewünscht zum {need_date} vor. "
+               "Uns liegt noch keine Auftragsbestätigung für {part_id}, Menge {qty}, gewünscht zum {requested_date} vor. "
                "Bitte bestätigen Sie Menge, Preis und Liefertermin bis {deadline}.")},
     "shipment_delay": {
         "en": ("Order {order_ref}: delivery date at risk",
@@ -320,6 +320,7 @@ def _extra(ctx: ToolContext, case: dict) -> dict:
     first = _con(ctx).execute("SELECT at FROM message WHERE case_id=? AND direction='out' ORDER BY at, rowid LIMIT 1",
                               (case["case_id"],)).fetchone()
     ex = {"need_date": case.get("need_date") or t.get("requested_date") or "", "qty": t.get("quantity", ""),
+          "requested_date": t.get("requested_date") or "",
           "currency": t.get("currency") or "", "first_sent_date": first["at"][:10] if first else "",
           "terms": f"{t.get('quantity', '?')} units at {t.get('unit_price', '?')} {t.get('currency', '')}, "
                    f"requested {t.get('requested_date', '?')}"}

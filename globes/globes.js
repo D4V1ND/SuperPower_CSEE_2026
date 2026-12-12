@@ -36,16 +36,16 @@ const sphere = (r, uniforms, frag, extra = {}) =>
   new THREE.Mesh(new THREE.SphereGeometry(r, 128, 64), new THREE.ShaderMaterial({ uniforms, vertexShader: VERT, fragmentShader: frag + OUT, ...extra }));
 
 // Soft halo just outside the limb: a back-faced shell, brightest where it meets the globe;
-// sun (optional) concentrates it on the lit side.
-function halo(color, r, power, strength, sun = new THREE.Vector3(), bias = 0) {
+// sun (optional) concentrates it on the lit side. light: alpha-blended instead of added, for globes drawn on a light page.
+function halo(color, r, power, strength, sun = new THREE.Vector3(), bias = 0, light = false) {
   const k = Math.sqrt(1 - 1 / (r * r)); // -dot(n,v) at the globe's silhouette
   return sphere(r, { c: { value: new THREE.Color(color) }, s: { value: sun } }, /* glsl */ `
     uniform vec3 c; uniform vec3 s; varying vec3 vN; varying vec3 vV;
     void main() {
       float i = pow(clamp(-dot(vN, vV) / ${k.toFixed(4)}, 0.0, 1.0), ${power.toFixed(2)}) * ${strength.toFixed(2)};
       i *= mix(1.0, smoothstep(-0.3, 0.8, dot(normalize(vN), s)), ${bias.toFixed(2)});
-      gl_FragColor = vec4(c * i, 1.0);`,
-    { side: THREE.BackSide, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false });
+      gl_FragColor = ${light ? 'vec4(c, clamp(i, 0.0, 1.0))' : 'vec4(c * i, 1.0)'};`,
+    { side: THREE.BackSide, blending: light ? THREE.NormalBlending : THREE.AdditiveBlending, transparent: true, depthWrite: false });
 }
 
 function softDot() {
@@ -87,6 +87,7 @@ function stage(el, { spin, tilt = 0.3, lon = 0, frame: fitTo = 1.28 }, build) { 
   };
   handle.flyHome = () => { focus = null; zoomTo = 1; };
   handle.isZoomed = () => zoomTo > 1.001;
+  handle.zoomLevel = () => zoom;   // 1 = default framing, up to 4
   handle.kick = v => { vel += v; };   // a spin impulse in rad/s that decays on its own (about 0.65 s time-constant)
 
   const fit = () => {
@@ -270,6 +271,8 @@ export function dayEarth(el, opts = {}) {
 // ---------------------------------------------------------------------------------------------
 // 4. Route Globe: dot-matrix land on a plum sphere, warm rim, arcs with travelling pulses,
 //    pulsing nodes. opts.nodes = [{ lat, lon, hub? }], opts.arcs = [[fromIndex, toIndex], ...]
+//    opts.palette (optional) recolours the sphere for a light page:
+//    { ocean, rim, halo, land: [far, near], landAlpha }  (any colour THREE.Color accepts; omit for the dark default)
 // ---------------------------------------------------------------------------------------------
 const PORTS = [
   { lat: 51.9, lon: 4.5 }, { lat: 53.5, lon: 10.0 }, { lat: 25.3, lon: 55.3 }, { lat: 1.3, lon: 103.8 },
@@ -278,20 +281,28 @@ const PORTS = [
 const LANES = [[0, 6], [6, 3], [2, 0], [3, 4], [5, 3], [1, 2], [7, 3], [6, 4]];
 
 export function routeGlobe(el, opts = {}) {
-  const { nodes = PORTS, arcs = LANES } = opts;
+  const { nodes = PORTS, arcs = LANES, palette } = opts;
+  const C = c => new THREE.Color(c);
+  const pal = palette && { ocean: { value: C(palette.ocean) }, rim: { value: C(palette.rim) },
+    land0: { value: C(palette.land[0]) }, land1: { value: C(palette.land[1]) }, landAlpha: { value: palette.landAlpha ?? 0.6 } };
   return stage(el, { spin: 0.017, tilt: 0.36, lon: 55, ...opts }, ctx => {
     const { scene, globe } = ctx;
     const warm = new THREE.Vector3(0.45, 0.6, 0.5).normalize();
     const u = { time: { value: 0 }, px: { value: 600 }, warm: { value: warm } };
 
-    globe.add(sphere(1, { warm: u.warm }, /* glsl */ `
+    globe.add(pal ? sphere(1, { warm: u.warm, ocean: pal.ocean, rim: pal.rim }, /* glsl */ `
+      uniform vec3 warm, ocean, rim; varying vec3 vN; varying vec3 vV;
+      void main() {
+        vec3 n = normalize(vN); float f = 1.0 - max(dot(n, normalize(vV)), 0.0);
+        vec3 col = mix(ocean, rim, pow(f, 3.0) * (0.55 + 0.35 * smoothstep(-0.4, 0.7, dot(n, warm))));
+        gl_FragColor = vec4(col, 1.0);`) : sphere(1, { warm: u.warm }, /* glsl */ `
       uniform vec3 warm; varying vec3 vN; varying vec3 vV;
       void main() {
         vec3 n = normalize(vN); float f = 1.0 - max(dot(n, normalize(vV)), 0.0);
         vec3 col = vec3(0.004, 0.002, 0.006) + vec3(0.008, 0.004, 0.011) * (1.0 - f);
         col += vec3(1.0, 0.42, 0.14) * pow(f, 5.0) * (0.4 + 1.2 * smoothstep(-0.4, 0.7, dot(n, warm)));
         gl_FragColor = vec4(col, 1.0);`));
-    scene.add(halo('#ff7a2e', 1.05, 3.2, 0.4));
+    scene.add(pal ? halo(palette.halo, 1.05, 2.4, 0.55, undefined, 0, true) : halo('#ff7a2e', 1.05, 3.2, 0.4));
 
     // dot-matrix land, sampled from the ocean mask once it loads
     new THREE.ImageLoader().setCrossOrigin('anonymous').load(TEX + 'earth_specular_2048.jpg', img => {
@@ -310,7 +321,7 @@ export function routeGlobe(el, opts = {}) {
       }
       const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
       globe.add(new THREE.Points(geo, new THREE.ShaderMaterial({
-        uniforms: u, transparent: true, depthWrite: false,
+        uniforms: { ...u, ...(pal || {}) }, defines: pal ? { PALETTE: 1 } : {}, transparent: true, depthWrite: false,
         vertexShader: /* glsl */ `
           uniform float px; uniform vec3 warm; varying float vA; varying float vT;
           void main() {
@@ -321,9 +332,16 @@ export function routeGlobe(el, opts = {}) {
           }`,
         fragmentShader: /* glsl */ `
           varying float vA; varying float vT;
+          #ifdef PALETTE
+          uniform vec3 land0, land1; uniform float landAlpha;
+          #endif
           void main() {
             float d = length(gl_PointCoord - 0.5); if (d > 0.5) discard;
+          #ifdef PALETTE
+            gl_FragColor = vec4(mix(land0, land1, vT), vA * smoothstep(0.5, 0.2, d) * landAlpha);
+          #else
             gl_FragColor = vec4(mix(vec3(0.62, 0.5, 0.92), vec3(1.0, 0.74, 0.52), vT), vA * smoothstep(0.5, 0.2, d) * 0.85);
+          #endif
           ` + OUT,
       })));
     });

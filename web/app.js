@@ -86,10 +86,10 @@ function renderAttention() {
   const tile = (k, sub, tone = "") => `<button class="tile ${tone} ${ui.view === k ? "on" : ""} ${n[k] ? "" : "zero"}" data-view="${k}" title="${VIEWS[k].title}">
       <span class="n">${ui.cases ? n[k] : "–"}</span><span class="l">${VIEWS[k].title}</span><span class="ls">${VIEWS[k].short}</span><span class="s">${sub}</span></button>`;
   $("#attention").innerHTML =
-    tile("drafts", "Waiting for your OK to send", n.drafts ? "accent" : "") +
-    tile("human", "Questions and escalations", n.human ? "warn" : "") +
+    tile("active", `${n.closed} closed`) +
     tile("stoppers", "Arrive after the Run-out Day", n.stoppers ? "high" : "") +
-    tile("active", `${n.closed} closed`);
+    tile("drafts", "Waiting for your OK to send", n.drafts ? "accent" : "") +
+    tile("human", "Questions and escalations", n.human ? "warn" : "");
 }
 
 function visibleRows() {
@@ -430,6 +430,11 @@ export function showTab(name) {
 }
 $("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab === "detail" && !ui.selected ? "overview" : ui.tab)));
 $("#dash-close").addEventListener("click", () => setDash(false));
+$("#home").addEventListener("click", async () => {   // home: back to the globe; already there, a fresh page
+  const zoomed = await plant().then((m) => m.isZoomed()).catch(() => false);
+  if (!dashOpen() && !zoomed) return location.reload();
+  setDash(false); plant().then((m) => m.home()).catch(() => {});
+});
 $("#needs-pill").addEventListener("click", () => showTab("overview"));
 document.querySelectorAll(".view").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 

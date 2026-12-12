@@ -7,8 +7,11 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel
 
-MODEL = os.environ.get("OPENAI_AGENT_MODEL", "gpt-5.6-terra")
-MAX_TURNS = int(os.environ.get("MAX_TURNS", 12))
+from data_factory.sync import env
+
+DEFAULT_MODEL = "gpt-5.6-terra"
+MODEL = env("OPENAI_AGENT_MODEL") or env("OPENAI_DATA_MODEL") or DEFAULT_MODEL
+MAX_TURNS = int(env("MAX_TURNS") or 12)
 
 
 @dataclass(frozen=True)

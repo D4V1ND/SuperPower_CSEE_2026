@@ -419,13 +419,14 @@ def case_append_inbound(con: sqlite3.Connection, *, case_id: str, supplier_id: s
     if dup:
         return {"message_id": dup[0], "duplicate": True, "state": get_case(con, case_id)["state"]}
     case = get_case(con, case_id)
+    cat = (classification or {}).get("category")
     with con:
         mid = add_message(con, case_id=case_id, direction="in", supplier_id=supplier_id, status="received",
                           subject=subject, body=body, channel_msg_id=channel_msg_id, in_reply_to=in_reply_to,
                           thread_id=thread_id or f"CASE-{case_id}", classification=classification, now=now)
-        con.execute("UPDATE followup SET status='cancelled' WHERE case_id=? AND status IN ('pending','claimed')",
-                    (case_id,))
-    cat = (classification or {}).get("category")
+        if cat != "auto_reply":  # an out-of-office is no answer: the follow-up still has to fire
+            con.execute("UPDATE followup SET status='cancelled' WHERE case_id=? AND status IN ('pending','claimed')",
+                        (case_id,))
     if case["state"] in ("awaiting_reply", "sourcing") and cat != "auto_reply":
         case = transition(con, case_id, "reply_received", actor=actor, now=now, tool="case_append_inbound",
                           note=f"inbound {channel_msg_id}")
@@ -635,7 +636,8 @@ def followup_tick(con: sqlite3.Connection, *, worker: str, config: dict | None =
     for f in con.execute("SELECT * FROM followup WHERE status='claimed' AND claimed_by=?", (worker,)).fetchall():
         case = get_case(con, f["case_id"])
         late = con.execute("SELECT 1 FROM message WHERE case_id=? AND direction='in' AND at>=(SELECT at FROM message "
-                           "WHERE message_id=?)", (f["case_id"], f["anchor_message_id"])).fetchone()
+                           "WHERE message_id=?) AND coalesce(json_extract(classification, '$.category'), '') <> 'auto_reply'",
+                           (f["case_id"], f["anchor_message_id"])).fetchone()
         if case["state"] != "awaiting_reply" or late:
             con.execute("UPDATE followup SET status='cancelled' WHERE followup_id=?", (f["followup_id"],))
             con.commit()

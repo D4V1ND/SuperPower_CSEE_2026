@@ -46,7 +46,7 @@ def triggers(tm, ctx, cand: dict) -> tuple[list[str], dict]:
         found.add("late_confirmation")
     if _confirmed(line) and (risk.get("verdict") in LATE_DEADLINE or line.get("days_overdue")):
         found.add("shipment_delay")
-    if line.get("has_conflict"):
+    if line.get("has_conflict") and not found:  # data_check sends no mail: combined in, it would mute the chase
         found.add("data_mismatch")
     checks = {"deadline": risk.get("verdict"), "price": price.get("verdict"), "quantity": qty.get("verdict")}
     return [t for t in TRIGGER_ORDER if t in found], checks

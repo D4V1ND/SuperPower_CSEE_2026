@@ -167,3 +167,13 @@ def test_inbox_lists_what_waits_for_the_human_and_what_the_agent_did(env):
     assert need["supplier_name"] and need["line_stopper"] is not None
     assert all("ts" in u and u["kind"] in ("action", "say") for u in body["updates"])
     assert body["updates"], "the fixture's transitions are in the audit log"
+
+
+def test_app_loads_dotenv_from_the_repo(monkeypatch, tmp_path):
+    """The agents read OPENAI_API_KEY from os.environ, so importing the app must load the repo's .env."""
+    import importlib
+    import app.main as m
+    calls = []
+    monkeypatch.setattr("dotenv.load_dotenv", lambda path=None, *a, **k: calls.append(path))
+    importlib.reload(m)
+    assert calls and calls[0] == m.ROOT / ".env"

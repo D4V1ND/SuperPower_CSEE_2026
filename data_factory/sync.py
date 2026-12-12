@@ -37,6 +37,12 @@ def env(name):
     return None
 
 
+
+def data_path(name, default):
+    """A file setting such as CLAIMS_DB: relative paths are relative to the repo, not to where the command runs."""
+    p = Path(env(name) or default)
+    return p if p.is_absolute() else ROOT / p
+
 def token():
     return env("LIO_TOKEN") or sys.exit("No LIO_TOKEN: put LIO_TOKEN=<team token from portal Settings> in .env")
 

@@ -171,6 +171,19 @@ def test_inbound_dedupe_cancels_followup_and_auto_reply_keeps_state(con, case):
     assert not cs.list_followups(con, cid)
 
 
+def test_an_out_of_office_reply_keeps_the_followup(con, case):
+    """An auto-reply is no answer: the follow-up stays pending and still fires, else the case waits forever."""
+    cid = case["case_id"]
+    mid = to_awaiting(con, case)
+    cs.schedule(con, cid, 24, "chase", mid, now=NOW)
+    cs.case_append_inbound(con, case_id=cid, supplier_id="S-1", channel_msg_id="in-0", subject="OOO", body="away",
+                           classification={"category": "auto_reply"}, now=NOW + timedelta(hours=1))
+    assert len(cs.list_followups(con, cid, ("pending",))) == 1
+    woken = []
+    res = cs.followup_tick(con, worker="w1", now=NOW + timedelta(hours=25), wake=lambda **k: woken.append(k))
+    assert [r["action"] for r in res] == ["woken"] and woken
+
+
 # ---- scheduler
 
 def test_followup_wakes_then_escalates_when_exhausted(con, case):
