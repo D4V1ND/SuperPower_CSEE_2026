@@ -48,6 +48,14 @@ def test_send_email_renders_german_with_token_evidence_and_transitions(env):
     assert con.execute("select count(*) from message where status='sent'").fetchone()[0] == 1
 
 
+def test_chase_states_the_date_we_requested_not_the_run_out_day(env):
+    """need_date is the Part's Run-out Day; telling the Supplier we 'requested' it invites a later delivery."""
+    con, case, tr, mk, _ = env
+    run(ta.send_email, mk(), case_id=case["case_id"], supplier_id="S-1", template="late_confirmation", facts=FACTS, evidence=EV)
+    body = tr.sent[0].body
+    assert "gewünscht zum 2026-03-06" in body and "requested for 2026-03-06" in body and "2026-03-09" not in body
+
+
 def test_no_to_argument_and_unknown_or_unreachable_supplier(env):
     _, case, tr, mk, _ = env
     assert "to" not in ta.send_email.tool.input_model.model_fields
