@@ -429,6 +429,7 @@ export function showTab(name) {
   setDash(true);
 }
 $("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab === "detail" && !ui.selected ? "overview" : ui.tab)));
+$("#dash-close").addEventListener("click", () => setDash(false));
 $("#needs-pill").addEventListener("click", () => showTab("overview"));
 document.querySelectorAll(".view").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
