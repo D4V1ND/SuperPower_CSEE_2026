@@ -134,3 +134,11 @@ All seven topics: round 1, feedback, round 2, final pass done. Final grep check:
 3. MCP spike (about 30 minutes): `stateless_http`, explicit JSON schemas on `MCPServer`, low-level `Server` over HTTP; confirm package pins by installing.
 4. Test early: does the portal rewrite subjects on replies (breaks the `[CASE-id]` token)?
 5. radar.py needs `run_out_with`, a workdays helper and net ordered quantity exposed (doc 02).
+
+## Decision from the user: financial rule
+Anything financially related always needs a human in the loop. No numeric auto-accept limits (the 5% price and 10% quantity placeholders are removed). Applied in:
+- doc 06: policy key `financial: human` replaces `max_price_delta_pct` and `max_qty_delta_pct`; gate 5 is now the financial rule; test: any price delta blocks accept language.
+- doc 03: commit guard became a financial guard; restating the Agreed Terms is allowed, accept or counter language is not.
+- doc 02: tolerances only detect and flag differences; they never allow acceptance.
+- doc 04: a confirmation closes a case only if price and quantity match exactly; only the date has a tolerance.
+Still placeholders: chase cap (2) and RFQ cap (5). Still open: who receives approvals vs escalations.

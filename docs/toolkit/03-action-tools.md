@@ -92,7 +92,7 @@ Owner defaults from config (approval policy). Sets case state `awaiting_human` w
 | Registered sender | send_*, reply_* | sender address is in `config.registered_senders` (portal list); chosen by the ToolManager, not the agent | `blocked`, audit alert |
 | Language | send_*, draft | `supplier.language` used; if missing, fall back to English and flag in `checks` | warn |
 | Evidence | send_*, reply_*, escalate | at least one `EvidenceRef`; each must resolve to an existing Claim (file+row) | `no_evidence` |
-| Commit guard | send_*, reply_* | templates `accept` / order confirmation language is blocked when delta exceeds `policy.max_price_delta_pct` or the action changes supplier; agent must call `escalate_to_human` | `needs_escalation` |
+| Financial guard | send_*, reply_* | Anything financial needs a human: `accept` / counter / order confirmation language is blocked for any price, spend or payment-terms change or a supplier switch; agent must call `escalate_to_human`. Restating the Agreed Terms is allowed | `needs_escalation` |
 | Idempotency | send_*, reply_*, escalate | key = (case_id, tool, template, target, round), matching doc 06. Derived by the ToolManager, never supplied by the agent; it sets `round` from the number of messages already sent in the case; same key returns the original `EmailRef` with `status=duplicate` | duplicate, no send |
 | Chase cap | send_email (chase templates) | max N chases per case (config, default 2); next attempt is rejected with hint "escalate" | `chase_limit` |
 | Rate / quiet hours | send_* | optional per-supplier min gap (config, default a few hours) | `too_soon`, retry time returned |

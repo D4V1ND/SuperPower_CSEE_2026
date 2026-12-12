@@ -210,9 +210,9 @@ offer:
   valid_until_warn_days: 2
   weights: {time: 0.5, quantity: 0.2, price: 0.3}
 ```
-All numbers above are placeholders to be confirmed with Dr. Vogt and Felix Brunner.
+These tolerances only decide when a difference is *detected* and flagged. They never allow the agent to accept anything financial: that always goes to a human.
 ## Ownership
-Tolerances (price %, quantity %, date days, runway bands, offer weights) live in this judgment config. Auto-accept limits, approval limits and the supplier-switch rule live in the ToolManager policy (doc 06). `evaluate_offer` returns facts (fits, `cost_impact`, `protects_line`) plus a recommended `action`; it never binds anything.
+Tolerances (price %, quantity %, date days, runway bands, offer weights) live in this judgment config. The financial rule (anything financial needs a human) and the supplier-switch rule live in the ToolManager policy (doc 06); there are no auto-accept limits. `evaluate_offer` returns facts (fits, `cost_impact`, `protects_line`) plus a recommended `action`; it never binds anything.
 ## Required from the data factory
 Assumed to be added (radar.py / doc 01):
 ```python

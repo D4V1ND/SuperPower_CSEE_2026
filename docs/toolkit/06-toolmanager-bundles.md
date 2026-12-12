@@ -14,9 +14,9 @@ Registry (doc 05)        bundles.yaml          policy section of bundles.yaml + 
 ```
 
 - The registry holds tools only. `bundles.yaml` holds bundles only. The manager joins them.
-- Owned here: **approval limits** (5% price, 10% quantity are placeholders) and the **supplier-switch rule** (any change of supplier is a `commit`, only a human closes it).
+- Owned here: the **financial rule** and the **supplier-switch rule**. **Financial rule (decided):** anything financially related always needs a human. That means accepting or countering a price, a quantity change that changes spend, payment terms, a new order, a supplier switch, or any commitment. No auto-accept limits exist. The agent may only restate the Agreed Terms and ask the supplier to confirm them (no new number offered), chase dates, and draft for a human. Any change of supplier is a `commit`, only a human closes it.
 - Not owned here: **check tolerances** (doc 02, `config/judgment.yaml`), tool schemas (doc 05), case states and reply labels (doc 04), email templates and per-tool checks (doc 03).
-- Side-effect levels are doc 05's: `read < write < external_send < commit`. (Doc 03 still writes `send`: to align.) Approval limits here are placeholders pending Dr. Vogt and Felix Brunner.
+- Side-effect levels are doc 05's: `read < write < external_send < commit`. (Doc 03 still writes `send`: to align.) Other limits (chase and RFQ caps) are placeholders.
 
 ## 2. Bundle config format
 
@@ -27,7 +27,7 @@ Registry (doc 05)        bundles.yaml          policy section of bundles.yaml + 
   policy:
     max_side_effect: external_send   # ceiling: write (drafts, case notes) | external_send
     commit: escalate                 # always: commits go to escalate_to_human
-    max_price_delta_pct: 5           # approval limits (smaller = stricter), customer-overridable
+    financial: human                 # always: any price, spend or commitment change needs a human (no numeric auto-accept)
     max_chases_per_case: 2           # matches doc 03 chase cap
 triggers: {line_stopper_unconfirmed: confirmation_chase, ...}   # section 6
 ```
@@ -61,14 +61,14 @@ delivery_watch:
 price_guard:
   description: >
     An order or confirmation price differs from the Agreed Terms. Verify the difference, then
-    accept (inside tolerance), counter (draft first when above the approval limit), or escalate.
+    restate the Agreed Terms to the supplier, then escalate to a human for any accept or counter (financial rule).
     Can read orders and terms, email the known supplier, escalate. Cannot place orders or switch
     supplier.
   state: [get_agreed_terms, get_order_line, get_price_history, get_supplier]
   judgment: [check_price, evaluate_offer]
   action: [draft_email, send_email, reply_email, escalate_to_human]
   memory: [case_get, case_update, case_add_question, schedule_followup, cancel_followup, audit_note]
-  policy: {max_side_effect: external_send, commit: escalate, max_price_delta_pct: 5, max_chases_per_case: 2}
+  policy: {max_side_effect: external_send, commit: escalate, financial: human, max_chases_per_case: 2}
 
 quantity_guard:
   description: >
@@ -79,7 +79,7 @@ quantity_guard:
   judgment: [check_quantity, evaluate_offer]
   action: [send_email, reply_email, escalate_to_human]
   memory: [case_get, case_update, case_add_question, schedule_followup, cancel_followup, audit_note]
-  policy: {max_side_effect: external_send, commit: escalate, max_qty_delta_pct: 10, max_chases_per_case: 2}
+  policy: {max_side_effect: external_send, commit: escalate, financial: human, max_chases_per_case: 2}
 
 supplier_fallback:
   description: >
@@ -163,7 +163,7 @@ Return shape is doc 05's: `{"ok": true, "result": ...}` or `{"ok": false, "error
 | Description | `"Combined bundle: A + B."`, then each source description in order, then `"Order of work: A first, then B if A cannot resolve it."` Deterministic template. |
 | Name | Sources joined by `+`, canonical order from `bundles.yaml` so the name is stable. |
 
-Rule of thumb: combining adds tools to look at and to act with, never loosens a gate. Example: `price_guard` (limit 5%, drafts) + `data_check` (ceiling `write`) gives ceiling `write`, so `send_email` is dropped; `draft_email` stays. If a combination is common and needs its own policy, add a named entry in YAML (a named bundle beats a computed one).
+Rule of thumb: combining adds tools to look at and to act with, never loosens a gate. Example: `price_guard` (financial: human, drafts) + `data_check` (ceiling `write`) gives ceiling `write`, so `send_email` is dropped; `draft_email` stays. If a combination is common and needs its own policy, add a named entry in YAML (a named bundle beats a computed one).
 
 ## 5. Policy gate pipeline for call()
 
@@ -175,7 +175,7 @@ Fixed order, structural checks first. First failing gate stops the call; every o
 | 2 | Side-effect level | `tool.side_effect <= policy.max_side_effect`; `commit` tools never run. Supplier switch or order placement (e.g. `case_update` closing with `alternative_supplier_committed`) is rejected here: use `escalate_to_human`. | `not_allowed` |
 | 3 | Known-supplier check | For `send_email`, `draft_email`: `supplier_id` in `supplier` table; for `send_rfq`: each id in table **and** on the case candidate list; for `reply_email`: recipient is the sender of `in_reply_to`, a known supplier. Address always from the table. | `unknown_supplier`, no retry |
 | 4 | Registered-sender check | Sender is chosen by the manager from `config.registered_senders`; if none valid, block. Only for `external_send` tools. | `not_allowed`, audit alert |
-| 5 | Approval limits | Derived values vs policy: price delta over `max_price_delta_pct` or quantity delta over `max_qty_delta_pct` blocks accept language and requires `draft_email` or `escalate_to_human`; chase cap, RFQ cap, evidence present (doc 03 checks). | `needs_approval` / hint "escalate" |
+| 5 | Financial rule and caps | Any price or spend change (price delta, quantity change that alters spend, payment terms, new order, supplier switch) blocks accept or counter language and requires `escalate_to_human`; restating the Agreed Terms is allowed. Also chase cap, RFQ cap, evidence present (doc 03 checks). | `needs_approval` / hint "escalate" |
 | 6 | Idempotency | Key (below) already done: return stored result, send nothing, `deduplicated: true`. | cached result |
 | 7 | Audit log | Written before and after (`audit_write`, doc 04): inputs, gate verdicts, output, bundle, `agent_id`, key. If the write fails, the call fails. | call fails |
 
@@ -233,7 +233,7 @@ Unit tests, no LLM or network; fresh `Registry()` with fake tools plus the real 
 1. **Inventory**: every tool in every bundle exists in the real registry every bundle has a description; unknown names fail at `get_bundle`.
 2. **get_bundle / schemas**: tools ordered by layer; `schemas()` has an input and output schema per tool; names stable across calls.
 3. **combine**: union of read layers; `price_guard+supplier_fallback` keeps `draft_email`; `price_guard+data_check` drops `send_email`; smallest numeric limit wins; order of arguments does not change the tool set.
-4. **Gates, one test each**: tool outside bundle; `commit` close of a case; unknown supplier; RFQ to non-candidate; unregistered sender; price delta 6% over limit 5%; chase cap; second identical `send_email` sends once with `deduplicated`; blocked call still audited.
+4. **Gates, one test each**: tool outside bundle; `commit` close of a case; unknown supplier; RFQ to non-candidate; unregistered sender; any price delta, however small, blocks accept language and requires `escalate_to_human`; chase cap; second identical `send_email` sends once with `deduplicated`; blocked call still audited.
 5. **Gate order**: a call failing gates 1 and 3 reports gate 1.
 6. **switch**: each classification row of section 6; `cannot_deliver` -> `supplier_fallback`; flags price+date -> combined; `no_reply` -> stay; 4th switch escalates.
 7. **Idempotency key**: same case/template/line same key; new `followup_attempts` new key; agent cannot pass a key.
@@ -245,4 +245,4 @@ Unit tests, no LLM or network; fresh `Registry()` with fake tools plus the real 
 - Idempotency key is derived in the manager from (case_id, tool, template, target, round), `round` = messages already sent in the case; the agent never supplies one. Facts are left out of the hash.
 - After re-reading docs 01-05 the inventory resolves fully. Wording drift between docs 03, 04 and 05 was fixed in the final pass (`external_send`, one `awaiting_human` state with a reason).
 - `escalate_to_human` is an internal `write`, so `data_check` needs no ceiling exception. A price decrease does not set `price_changed`, so it never switches to `price_guard`.
-- Doubt: approval limits (5% price, 10% quantity, 2 chases, 5 RFQs) are placeholders pending Dr. Vogt and Felix Brunner; per-customer overrides live in config, not code.
+- Decided: anything financial always needs a human (no numeric auto-accept limits). Chase cap (2) and RFQ cap (5) stay as placeholders; per-customer overrides live in config, not code.
