@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sqlite3
+from data_factory.sync import data_path
 from collections import Counter
 from datetime import timedelta
 from email.utils import parseaddr
@@ -33,8 +34,8 @@ RUNNABLE = ("opened", "reply_received")
 
 def make_manager() -> ToolManager:
     """ToolManager over CLAIMS_DB (read-only) and CASE_DB, mail via SMTP/IMAP when SMTP_HOST is set, else dry run."""
-    path = os.environ.get("CLAIMS_DB", "data/claims.sqlite")
-    if not os.path.exists(path):
+    path = data_path("CLAIMS_DB", "data/served.sqlite")
+    if not path.exists():
         raise FileNotFoundError(f"{path} not found: run data_factory.sync, data_factory.pipeline and data_factory.radar first, or set CLAIMS_DB")
     claims = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     claims.row_factory = sqlite3.Row
@@ -44,12 +45,12 @@ def make_manager() -> ToolManager:
     cfg["mail"] = {**cfg["mail"], "sender": sender}
     cfg["registered_senders"] = [s for s in cfg.get("registered_senders", []) if "@" in str(s)] or [sender]
     transport = SmtpImapTransport() if os.environ.get("SMTP_HOST") else DryRunTransport()
-    return review.install(build_manager(claims, cs.connect(os.environ.get("CASE_DB", "data/cases.sqlite")),
+    return review.install(build_manager(claims, cs.connect(str(data_path("CASE_DB", "data/cases.sqlite"))),
                                         transport, cfg))
 
 
 def _log() -> SessionLog:
-    return SessionLog(os.environ.get("SESSION_LOG", "logs/sessions.jsonl"))
+    return SessionLog(data_path("SESSION_LOG", "logs/sessions.jsonl"))
 
 
 # ---------------------------------------------------------------- inbound mail

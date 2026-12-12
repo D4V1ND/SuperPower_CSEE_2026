@@ -27,14 +27,15 @@ from data_factory import backend
 
 from app import places
 
+from data_factory.sync import data_path
 from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
 
 ROOT = Path(__file__).resolve().parent.parent
-CLAIMS_DB = Path(os.environ.get("CLAIMS_DB", ROOT / "data" / "served.sqlite"))
-CASE_DB = Path(os.environ.get("CASE_DB", ROOT / "data" / "cases.sqlite"))
-SESSION_LOG = Path(os.environ.get("SESSION_LOG", ROOT / "logs" / "sessions.jsonl"))
-DATA_ROOT = Path(os.environ["DATA_ROOT"]) if os.environ.get("DATA_ROOT") else \
+CLAIMS_DB = data_path("CLAIMS_DB", "data/served.sqlite")
+CASE_DB = data_path("CASE_DB", "data/cases.sqlite")
+SESSION_LOG = data_path("SESSION_LOG", "logs/sessions.jsonl")
+DATA_ROOT = data_path("DATA_ROOT", "data/portal") if os.environ.get("DATA_ROOT") else \
     next((p for p in (ROOT / "data" / "portal", ROOT / "data" / "acme") if p.is_dir()), ROOT / "data" / "portal")
 CLAIM_TABLES = ("part", "supplier", "agreed_terms", "order_line", "goods_receipt", "shipment", "stock",
                 "production_plan", "bom")
