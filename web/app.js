@@ -134,7 +134,8 @@ function syncRunning(list) {   // Run agent is not pressable while the agent alr
   const b = document.querySelector('#detail [data-act="run"]');
   if (!c || !b || b.dataset.busy) return;
   const why = runWhy(c);
-  b.disabled = !!why; b.title = why;
+  b.disabled = !!why;
+  if (why) b.parentElement.dataset.tip = why; else delete b.parentElement.dataset.tip;
   b.textContent = c.running ? "Running…" : "Run agent";
 }
 async function loadCases() {
@@ -320,7 +321,7 @@ function renderDetail(d) {
         ${c.next_check_at ? `<span class="muted">next check ${fmtTime(c.next_check_at)}</span>` : ""}
         ${c.need_date ? `<span class="muted">needed by ${fmtDate(c.need_date)}</span>` : ""}</div>
       <div class="controls">
-        <button class="btn primary" data-act="run" ${runWhy(c) ? `disabled title="${esc(runWhy(c))}"` : ""}>${c.running ? "Running…" : "Run agent"}</button>
+        <span class="tipwrap" ${runWhy(c) ? `data-tip="${esc(runWhy(c))}"` : ""}><button class="btn primary" data-act="run" ${runWhy(c) ? "disabled" : ""}>${c.running ? "Running…" : "Run agent"}</button></span>
         <button class="btn" data-act="takeover" ${closed || c.state === "awaiting_human" ? "disabled" : ""}>Take over</button>
         <button class="btn ghost" data-act="close" ${closed ? "disabled" : ""}>Close case</button>
         <label class="auto" title="On: the agent runs this case by itself whenever it has something to do (new case or a Supplier reply). It still stops for your approval or decision.">

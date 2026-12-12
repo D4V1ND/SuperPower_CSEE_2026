@@ -66,6 +66,13 @@ button { font: inherit; color: inherit; }
 .btn.ghost { border-color: transparent; background: none; color: var(--dim); }
 .btn.ghost:hover { background: var(--glass-2); color: var(--text); }
 .btn:disabled { opacity: .35; pointer-events: none; }
+/* a blocked button cannot be hovered itself, so its wrapper carries the reason */
+.tipwrap { position: relative; display: inline-flex; }
+.tipwrap[data-tip]::after { content: attr(data-tip); position: absolute; z-index: 20; left: 0; top: calc(100% + 8px); width: max-content; max-width: 260px; padding: 8px 12px; border-radius: 10px;
+  background: #1d2125; color: #fff; font-size: 13px; line-height: 1.4; pointer-events: none; opacity: 0; transform: translateY(-4px);
+  transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out); }
+.tipwrap[data-tip]:hover::after, .tipwrap[data-tip]:focus-within::after { opacity: 1; transform: none; }
+@media (prefers-reduced-motion: reduce) { .tipwrap[data-tip]::after { transition: none; } }
 kbd { display: inline-block; min-width: 18px; margin-right: 3px; padding: 0 5px; border: 1px solid var(--line-2); border-radius: 6px;
   color: var(--dim); font: 500 11.5px/16px var(--mono); text-align: center; }
 
