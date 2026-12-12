@@ -447,8 +447,11 @@ def send_rfq(ctx: ToolContext, case_id: str, candidate_supplier_ids: list[str], 
     problems = []
     if t.get("quantity") is not None and conditions.quantity < Decimal(str(t["quantity"])):
         problems.append("quantity below the original order")
-    if t.get("requested_date") and conditions.need_date > date.fromisoformat(str(t["requested_date"])[:10]):
-        problems.append("need date later than the original")
+    # The latest date that still protects production: the original order date, or the case's need date (when the
+    # line runs out) if that is later.
+    latest = max((date.fromisoformat(str(d)[:10]) for d in (t.get("requested_date"), case.get("need_date")) if d), default=None)
+    if latest and conditions.need_date > latest:
+        problems.append("need date later than the original order and the case need date")
     if t.get("unit_price") is not None and conditions.target_price is not None \
             and conditions.target_price > Decimal(str(t["unit_price"])):
         problems.append("target price above the Agreed Terms")
