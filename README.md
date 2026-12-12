@@ -167,24 +167,29 @@ The buyer's view of what the agent is doing, built on the FastAPI backend.
 
 ```
 data_factory/   loaders, extraction, sync.py           (Davin)
-agents/         agent specs, runner, reviewer          (Jackson)
+agent_factory/  agent specs, runner, reviewer          (Jackson)
 tools/          definitions + implementations          (Chia)
 app/            FastAPI routes                         (Wen, Jackson)
 web/            frontend and 3D view                   (Wen)
 data/           Acme data, git-ignored
+docs/CONTRACT.md  the names the packages share
 ```
+
+The agent package is `agent_factory/`, not `agents/`, because `agents` is the import name of the OpenAI Agents SDK.
 
 ## Setup
 
 ```bash
 cp .env.example .env    # fill in LIO_TOKEN and OPENAI_API_KEY
+uv venv && uv pip install -r requirements.txt
 ```
 
 The Acme data lives in `data/` and is git-ignored. Lio's rules: use it only for this hackathon and never share it outside the team.
 
 ## Tech stack
 
-- [OpenAI SDK](https://github.com/openai/openai-python): LLM calls and agents
+- [OpenAI SDK](https://github.com/openai/openai-python): LLM calls and document extraction
+- [OpenAI Agents SDK](https://github.com/openai/openai-agents-python): agent loop, tools, typed outputs
 - [FastAPI](https://fastapi.tiangolo.com/): backend
 
 ## Business model
