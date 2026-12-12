@@ -62,6 +62,13 @@ def test_terms_and_alternatives(ctx):
     assert ids[0] == "S-2" and "S-1" not in ids and "S-3" not in ids and "S-3" in alt["unreachable"]
 
 
+
+def test_alternatives_rank_similar_parts_above_same_product(ctx):
+    ctx.claims_db.execute("update part set name='Cable seal' where part_id='P-1003'")   # S-1 supplies it; S-4 only the Housing
+    alt = call(ctx, "find_alternative_suppliers", part_id="P-1005", exclude_supplier_ids=["S-2"])["items"]
+    assert [(c["supplier"]["supplier_id"], c["basis"]) for c in alt] == [("S-1", "similar_parts"), ("S-4", "same_product_parts")]
+
+
 def test_shipments_receipts_stock_runout(ctx):
     sh = call(ctx, "get_shipments", order_number="PO-110")["items"]
     assert sh[0]["eta_slipped_days"] == 2

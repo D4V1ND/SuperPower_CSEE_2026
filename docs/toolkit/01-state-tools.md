@@ -121,13 +121,13 @@ Notes: `supplier_now`; with `part_id`: suppliers in `agreed_terms_now` or `order
 ```python
 class Candidate(BaseModel):
     supplier: Supplier
-    basis: Literal["terms_for_part","past_orders_for_part","same_product_parts"]
+    basis: Literal["terms_for_part","past_orders_for_part","similar_parts","same_product_parts"]
     evidence_parts: list[str]; last_order_date: str | None
     terms: AgreedTerms | None                   # price, lead time, min order if known
     open_lines: int; late_lines: int            # reliability signal
 def find_alternative_suppliers(part_id: str, exclude_supplier_ids: list[str] = [], limit: int = 5) -> list[Candidate]
 ```
-Notes: (1) `agreed_terms_now` where part, supplier not excluded: `terms_for_part`. (2) `order_state` for the part with status delivered or received_qty > 0: `past_orders_for_part`. (3) `bom_now` products containing the Part, their other Parts, suppliers of those via `order_state`: `same_product_parts` (weak, no part category exists). Rank 1 < 2 < 3, then fewer `late_lines`. Drop suppliers with NULL email (cannot be asked), list them in `unreachable`. Empty list is a valid answer: escalate. Never returns suppliers outside `supplier_now`.
+Notes: (1) `agreed_terms_now` where part, supplier not excluded: `terms_for_part`. (2) `order_state` for the part with status delivered or received_qty > 0: `past_orders_for_part`. (3) suppliers via `order_state` of other Parts whose names share a word of 4+ letters (e.g. "die-cast aluminium"): `similar_parts`, standing in for a part category the data does not carry. (4) `bom_now` products containing the Part, their other Parts, suppliers of those via `order_state`: `same_product_parts` (weak). Rank 1 < 2 < 3 < 4, then fewer `late_lines`. Drop suppliers with NULL email (cannot be asked), list them in `unreachable`. Empty list is a valid answer: escalate. Never returns suppliers outside `supplier_now`.
 
 ### 2.7 `get_shipments`
 **Description:** Shipments (left the Supplier, not yet arrived) carrying an order or Part, with expected arrival, status and slip. `[]` means nothing known on the way, not nothing on the way.

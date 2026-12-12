@@ -1,5 +1,6 @@
 """API over a made-up claims.sqlite (tests/toolkit/fixtures.py) and cases.sqlite (toolkit.casestore). Synthetic data only."""
 import importlib
+import json
 import os
 import sqlite3
 import sys
@@ -177,3 +178,104 @@ def test_app_loads_dotenv_from_the_repo(monkeypatch, tmp_path):
     monkeypatch.setattr("dotenv.load_dotenv", lambda path=None, *a, **k: calls.append(path))
     importlib.reload(m)
     assert calls and calls[0] == m.ROOT / ".env"
+
+
+def test_money_costs_a_stopped_line_rates_suppliers_and_tracks_prices(env):
+    c, b, m = env
+    (b["root"] / "products.csv").write_text("product_id,name,assembly_line,std_cost_eur\nPR-1,Pump One,L1,12.5\n")
+    m.std_costs.cache_clear()
+    d = c.get("/api/money").json()
+    pr1, pr2 = d["lines"]
+    assert (pr1["per_day"], pr1["currency"], pr1["line"]) == (250.0, "EUR", "L1")
+    assert pr1["first_out"] == {"part_id": "P-1005", "name": "Cable", "run_out_day": "2026-03-04", "line_stopper": True}
+    assert pr2["per_day"] is None and pr2["first_out"]["part_id"] == "P-1002"   # PR-2's Cable left its BOM in 2025
+    s1 = next(s for s in d["suppliers"] if s["supplier_id"] == "S-1")
+    assert (s1["delivered"], s1["on_time"], s1["slipping"], s1["avg_slip_days"]) == (1, 1, 3, 4.3)
+    housing = next(p for p in d["parts"] if p["part_id"] == "P-1002")
+    assert [s["supplier_id"] for s in housing["suppliers"]] == ["S-1", "S-4"]
+    assert housing["suppliers"][0]["change_pct"] == 10.0 and housing["suppliers"][0]["lead_days"] == 17
+
+
+def test_a_person_decides_an_escalation_by_picking_an_option(env):
+    c, b, _ = env
+    con, cid = cs.connect(os.environ["CASE_DB"]), b["other"]
+    opts = json.dumps([{"key": "approve_close", "label": "Accept and close", "consequence": "Date accepted."},
+                       {"key": "ask_more", "label": "Ask for air freight", "consequence": "Agent asks again."}])
+
+    def escalate(eid):
+        con.execute("insert into escalation(escalation_id, case_id, reason, brief, options, recommended, created_at) "
+                    "values (?, ?, 'policy_block', 'Date moved.', ?, 'approve_close', '2026-03-02T00:00:00Z')", (eid, cid, opts))
+        cs.transition(con, cid, "awaiting_human", actor="agent:a1", human_reason="escalation", note="needs a person",
+                      pending_action={"escalation_id": eid})
+
+    escalate("E-1")
+    assert c.post(f"/api/cases/{cid}/decide", json={"option": "nope"}).status_code == 400
+    assert c.post(f"/api/cases/{cid}/decide", json={"option": "ask_more"}).json()["state"] == "reply_received"
+    assert cs.list_questions(con, cid)[-1]["answer"].startswith("Ask for air freight")   # the agent sees the choice
+    assert cs.get_case(con, cid)["bundle"] == "confirmation_chase"
+    con.execute("update escalation set options=? where escalation_id='E-1'", (json.dumps(
+        [{"key": "assess_alternate", "label": "Authorize alternate sourcing assessment", "consequence": "RFQs go out."}]),))
+    cs.transition(con, cid, "awaiting_human", actor="agent:a1", human_reason="escalation", note="again",
+                  pending_action={"escalation_id": "E-1"})
+    con.execute("update escalation set status='open' where escalation_id='E-1'")
+    con.commit()
+    c.post(f"/api/cases/{cid}/decide", json={"option": "assess_alternate"})
+    assert cs.get_case(con, cid)["bundle"] == "supplier_fallback"   # the agent that can look for other Suppliers
+    escalate("E-2")
+    done = c.post(f"/api/cases/{cid}/decide", json={"option": "approve_close"}).json()
+    assert (done["state"], done["outcome"]) == ("closed", "resolved_by_human")
+    assert c.post(f"/api/cases/{cid}/decide", json={"option": "approve_close"}).status_code == 409
+
+
+def test_auto_run_is_switched_per_case(env):
+    c, b, _ = env
+    cid = b["other"]
+    assert c.post(f"/api/cases/{cid}/auto", json={"on": True}).json() == {"case_id": cid, "auto_run": True}
+    assert next(x for x in c.get("/api/cases").json() if x["case_id"] == cid)["auto_run"] is True
+    assert c.get(f"/api/cases/{b['stopper']}").json()["case"]["auto_run"] is False
+    c.post(f"/api/cases/{cid}/auto", json={"on": False})
+    assert c.get(f"/api/cases/{cid}").json()["case"]["auto_run"] is False
+
+
+def test_escalations_are_emailed_to_the_right_colleague_and_their_reply_decides(env):
+    c, b, m = env
+    from app import colleagues as col
+    from toolkit.transport import InMemoryTransport
+    root = b["root"]
+    (root / "context").mkdir()
+    (root / "context" / "contacts.csv").write_text("name,role,email\nDr. Ann Head,Head of Procurement,ann@x.test\n"
+                                                   "Bo Buyer,Senior Buyer (Cables),bo@x.test\nCy Quiet,Buyer (Seals),cy@x.test\n")
+    (root / "context" / "profile.md").write_text("# Acme\n\n## Who answers\n\n- Dr. Ann Head, Head of Procurement\n- Bo Buyer, Senior Buyer\n\n## Data\n")
+    (root / "parts.csv").write_text("part_id,category\nP-1005,Cables\nP-1003,Seals\n")
+    for f in (col.contacts, col.responders, col.categories):
+        f.cache_clear()
+    assert col.pick(root, "P-1005", "senior_buyer")["name"] == "Bo Buyer"
+    assert col.pick(root, "P-1003", "senior_buyer")["name"] == "Dr. Ann Head"   # the Seals buyer does not answer email
+    assert col.pick(root, "P-1005", "head_of_procurement")["name"] == "Dr. Ann Head"
+    two = [{"key": "a", "label": "A"}, {"key": "b", "label": "B"}]
+    assert col.choice("Option 2 please", two) == "b" and col.choice("2027-01-12 works for us", two) is None
+    assert col.choice("hi. 2. start the assessment now, we lose 4 days otherwise", two) == "b"
+
+    con, cid = cs.connect(os.environ["CASE_DB"]), b["other"]
+    con.execute("insert into escalation(escalation_id, case_id, reason, brief, options, recommended, owner, created_at) "
+                "values ('E-1', ?, 'policy_block', 'Date moved.', ?, 'approve_close', 'senior_buyer', '2026-03-02T00:00:00Z')",
+                (cid, json.dumps([{"key": "approve_close", "label": "Accept and close", "consequence": "Date accepted."},
+                                  {"key": "ask_more", "label": "Ask for air freight", "consequence": "Agent asks again."}])))
+    cs.transition(con, cid, "awaiting_human", actor="agent:a1", human_reason="escalation", note="needs a person",
+                  pending_action={"escalation_id": "E-1"})
+    mail = InMemoryTransport()
+    assert col.ask_open_escalations(con, mail, "agent@acme.test", root) == ["E-1"]
+    sent = mail.sent[0]
+    assert sent.to == "bo@x.test" and f"[CASE-{cid}]" in sent.subject and "1. Accept and close (recommended)" in sent.body
+    assert col.ask_open_escalations(con, mail, "agent@acme.test", root) == []   # asked once
+    card = next(n for n in c.get("/api/inbox").json()["needs"] if n["case_id"] == cid)
+    assert card["escalation"]["asked"] == "Bo Buyer, Senior Buyer (Cables)"
+
+    reply = {"message_id": "<r1>", "sender": "Bo Buyer <bo@x.test>", "subject": "Re: " + sent.subject,
+             "body": "1, fine by me.\n\nOn Mon, Supplier Chaser wrote:\n> 2. Ask for air freight"}
+    stranger = {**reply, "message_id": "<r2>", "sender": "eve@evil.test"}
+    assert col.read_answers(con, [reply, stranger, reply], root, m.apply_decision) == [
+        {"case_id": cid, "from": "Bo Buyer", "option": "approve_close"}]
+    assert cs.get_case(con, cid)["state"] == "closed"
+    thread = c.get(f"/api/cases/{cid}").json()["messages"]
+    assert [(x["direction"], x["contact"]["name"]) for x in thread if x["contact"]] == [("out", "Bo Buyer"), ("in", "Bo Buyer")]
