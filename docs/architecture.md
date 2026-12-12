@@ -11,8 +11,8 @@ flowchart LR
   portal["Lio portal API"] -- "Source Files" --> sync["sync.py"]
   sync -- "data/portal + change log" --> pipeline["pipeline.py"]
   pipeline -- "Claims in SQLite" --> radar["radar.py"]
-  radar -- "run_out table" --> chaser["Supplier Chaser (next)"]
-  pipeline <-. "draft and check a Recipe" .-> ai["OpenAI API"]
+  radar -- "resolved tables + run_out" --> chaser["Supplier Chaser tools (toolkit/)"]
+  pipeline <-. "draft and check a Recipe; read each PDF once" .-> ai["OpenAI API"]
   pipeline <-. "questions the data can't answer" .-> person["Person"]
   radar <-. "Built-in Part?" .-> ai
   radar <-. "Built-in Part?" .-> person
@@ -21,8 +21,8 @@ flowchart LR
 | Part | Job | Writes |
 |---|---|---|
 | `sync.py` | Mirrors the portal, once or every N minutes (`--every 5`). Keeps the old copy of every file it replaces or removes. | `data/portal/`, `data/portal-history/`, `data/portal-changes.jsonl` |
-| `pipeline.py` | Finds each table's Layout by its header row, gets a proven Recipe for it, then reads every row strictly into Claims | `data/recipes/*.json`, `data/claims.sqlite` |
-| `radar.py` | Combines the Claims into one value per fact, detects Built-in Parts, walks production days to each part's Run-out Day | tables `run_out` and `conflicts` in `data/claims.sqlite`, `data/decisions.json` |
+| `pipeline.py` | Finds each table's Layout by its header row, gets a proven Recipe for it, then reads every row strictly into Claims. Has `documents.py` read every PDF. | `data/recipes/*.json`, `data/documents/<sha256>.json`, `claim_*` tables in `data/claims.sqlite` |
+| `radar.py` | Combines the Claims into one value per fact (the resolved tables), detects Built-in Parts, walks production days to each part's Run-out Day | resolved tables, `run_out` and `conflicts` in `data/claims.sqlite`, `data/decisions.json` |
 
 Everything under `data/` is git-ignored: Customer data never enters the repo.
 
@@ -33,10 +33,11 @@ Everything under `data/` is git-ignored: Customer data never enters the repo.
 3. **Write a Recipe.** For a Layout with no Recipe yet, the AI drafts one from the column names and the first 25 rows: which business objects the table holds, which column fills which field, and how values are written (date format, decimal comma, ID template, the meaning of each status code).
 4. **Prove the Recipe.** The AI checks the draft against evidence from this table and the Customer's other tables. What the data proves is accepted. What it can't prove becomes a question for a person, answered once and saved in the Recipe (ADR 0003).
 5. **Read rows into Claims.** Plain code applies the Recipe to every row. Each Claim keeps its Source File, row number and file time. The same input always gives the same Claims.
-6. **Set aside what fails.** A row that doesn't fit its Recipe goes to the Needs-a-Look List with the reason. If more than half of a table's rows for one business object fail, all of that object's rows from that table are left out and named in a warning; the table's other objects are still read. Nothing is guessed.
-7. **Combine the Claims** (`radar.py`). When files disagree about a fact, the newest Claim wins: the file's change time first, then the row's own time. A tie goes to the most cautious value (ADR 0002). Disagreements about quantities, plan figures and shipment dates are kept in the `conflicts` table.
-8. **Find Built-in Parts.** A part the plan uses but that is never ordered or received may arrive fitted inside another part. The AI decides only on proof; otherwise a person does. The decision is saved in `decisions.json`.
-9. **Walk to the Run-out Day.** Start from the stock, add arrivals on the day they land (a goods receipt dated after the stock count; else the shipment ETA; else the promised date; else the requested date, labelled as not confirmed), subtract each day's use from the Production Plan and Bill of Materials, and stop on the first day the stock can't cover the use. Overdue orders and orders not yet approved are not counted; they appear in the note.
+6. **Read the documents** (`documents.py`). Every PDF goes to the AI once, as the text pypdf extracts (page by page, no file name) or, for a scan without text, as the PDF itself. The AI sorts it (Order Confirmation, contract, Supplier Notice, other) and, for an Order Confirmation, copies each confirmed line: order and line number, part number, date, quantity, price, currency, drawing revision, page. The result is saved under the file's sha256, so a renamed file is not read again and an update reads only new or changed PDFs. Each line becomes a Claim with the page as its row. A part number stays a raw Supplier Part Number unless the document labels it as the Customer's. A document the AI could not read goes to the Needs-a-Look List and is tried again next run.
+7. **Set aside what fails.** A row that doesn't fit its Recipe goes to the Needs-a-Look List with the reason. If more than half of a table's rows for one business object fail, all of that object's rows from that table are left out and named in a warning; the table's other objects are still read. Nothing is guessed.
+8. **Combine the Claims** (`radar.py`). When files disagree about a fact, the newest Claim wins: the file's change time first, then the row's own time. A tie goes to the most cautious value (ADR 0002). Disagreements are kept in the `conflicts` table, keyed by object, key and field. The result is written as resolved tables, one row per fact (section D). An Order Confirmation's line is matched to a Part only by proof: the Customer's number on it, a Supplier Part Number that is exactly a Customer part number, or the order line it names.
+9. **Find Built-in Parts.** A part the plan uses but that is never ordered or received may arrive fitted inside another part. The AI decides only on proof; otherwise a person does. The decision is saved in `decisions.json`.
+10. **Walk to the Run-out Day.** Start from the stock, add arrivals on the day they land (a goods receipt dated after the stock count; else the shipment ETA; else the date of the newest Order Confirmation; else the promised date; else the requested date, labelled as not confirmed), subtract each day's use from the Production Plan and Bill of Materials, and stop on the first day the stock can't cover the use. Overdue orders and orders not yet approved are not counted; they appear in the note.
 
 ## The output
 
@@ -87,7 +88,7 @@ The AI's draft read `storniert` as open. It couldn't prove that, so it asked, an
 
 ### B. Claims: one per fact, with where it came from
 
-One SQLite table per business object: `part`, `supplier`, `agreed_terms`, `order_line`, `goods_receipt`, `shipment`, `stock`, `production_plan`, `bom`. The fields of each come from `OBJECTS` in [`pipeline.py`](../pipeline.py). Every row also carries `src_file`, `src_row` and `src_time`.
+One SQLite table per business object, named `claim_<object>`: `part`, `supplier`, `agreed_terms`, `order_line`, `goods_receipt`, `shipment`, `stock`, `production_plan`, `order_confirmation`, `bom`. The fields of each come from `OBJECTS` in [`pipeline.py`](../pipeline.py). Every row also carries `src_file`, `src_row` and `src_time`.
 
 ```json
 [
@@ -102,6 +103,8 @@ One SQLite table per business object: `part`, `supplier`, `agreed_terms`, `order
 
 Empty fields (`currency`, `order_date`, `requested_date`, `delivered_date`) are left out above. The second line has a negative quantity and the status `cancelled`, so it is counted as a Cancellation Line: it subtracts from its order.
 
+The `document` table lists every PDF read: `src_file`, `fingerprint`, `kind`, `language`.
+
 Rows that could not be read go to `needs_a_look`. A row number of `null` means a whole table was left out, or, when `object` is filled, that object's rows from it:
 
 | `src_file` | `src_row` | `object` | `reason` |
@@ -112,7 +115,7 @@ Rows that could not be read go to `needs_a_look`. A row number of `null` means a
 
 ### C. `run_out`: one row per part
 
-What the Supplier Chaser reads. Columns: `part_id`, `name`, `stock`, `daily_use`, `run_out_day` (null when the part doesn't run out within 180 production days, is built in, isn't used by the plan, or has no stock while a stock file is left out), `next_arrival`, `note`.
+What the Supplier Chaser reads. Columns: `part_id`, `name`, `stock`, `daily_use`, `run_out_day` (null when the part doesn't run out within 180 production days, is built in, isn't used by the plan, or has no stock while a stock file is left out), `next_arrival` (as text) and its parts `next_arrival_date`, `next_arrival_qty`, `next_arrival_basis` (receipt, shipment, confirmed, promised or requested), `note`, `built_in_into`.
 
 ```json
 [
@@ -134,6 +137,19 @@ What the Supplier Chaser reads. Columns: `part_id`, `name`, `stock`, `daily_use`
 
 The `note` column says what to trust less: a file that was left out, an order split across shipments in unknown parts, an order that is overdue or not yet approved.
 
+### D. Resolved tables: one row per fact
+
+What the tools in `toolkit/` read (columns as in [`docs/toolkit/01-state-tools.md`](toolkit/01-state-tools.md) section 1). Every row cites the Claim it comes from (`src_file`, `src_row`, `src_time`), and `has_conflict` marks a fact with a row in `conflicts`.
+
+| Table | One row per | Notes |
+|---|---|---|
+| `order_state` | order and part | `ordered_qty` net of Cancellation Lines, `received_qty`, `open_qty`, `line_numbers` (JSON), `due_date` with `due_basis` (confirmed, promised, requested, none), `confirmed_date/qty/price` from the newest Order Confirmation, `status` |
+| `order_confirmation` | confirmed line | written only when there are confirmations; without it the tools know a missing confirmation may just be unread |
+| `receipt_state` | Goods Receipt | the same receipt in two exports counts once |
+| `shipment_state` | reference | `eta`, `eta_prev` (an older Claim's ETA), `carries` (JSON order/part pairs), `split_unknown` |
+| `part`, `supplier`, `agreed_terms`, `stock`, `bom`, `production_plan` | key of the object | newest Claim wins; `stock` is totalled per file first; `bom` keeps the newest file's lines; `units_per_day` filled from weekly figures |
+| `data_gaps` | file left out | `src_file`, `object`, `reason` |
+
 ## Run it
 
 ```powershell
@@ -149,6 +165,7 @@ Keys go in `.env` (copy `.env.example`): `LIO_TOKEN` for `sync.py`, `OPENAI_API_
 ```powershell
 .venv\Scripts\python test_pipeline.py
 .venv\Scripts\python test_sync.py
+.venv\Scripts\python test_documents.py
 ```
 
 ## Known gaps
@@ -157,3 +174,5 @@ Keys go in `.env` (copy `.env.example`): `LIO_TOKEN` for `sync.py`, `OPENAI_API_
 - An order split across several shipments in unknown parts is counted in full on the latest one: cautious, and may raise a false alarm.
 - A stock snapshot newer than the goods-receipts export can count one delivery twice.
 - There is no holiday calendar: Monday to Friday are production days.
+- Word files are not read yet, and contracts and Supplier Notices are only sorted, not extracted.
+- An Order Confirmation's date is used over the order export's promised date even when the export changed later (the export's file time moves on every sync); the difference is kept as a Conflict.

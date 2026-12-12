@@ -1,19 +1,19 @@
 """FastAPI backend: JSON API under /api, static UI from web/.
 
-Other packages (data_factory.loaders, tools.impl, agent_factory) are imported lazily inside
-the endpoints that need them, so the app starts while they are still being built.
+Reads: Claims and resolved tables in CLAIMS_DB (sync.py -> pipeline.py -> radar.py), case memory in CASE_DB
+(toolkit.casestore). Human actions write through casestore with a human actor. The agent runner
+(agent_factory.runner) is imported lazily inside the endpoints that need it.
 """
 from __future__ import annotations
 
-from dotenv import load_dotenv
-
-load_dotenv()
-
 import csv
+import json
 import os
+import re
+import sqlite3
 import threading
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -25,14 +25,17 @@ from pydantic import BaseModel
 
 import backend
 
-from data_factory.models import (
-    TRANSITIONS, CaseState, OrderLine, Person, Shipment, StockCover, Supplier,
-)
-from data_factory.store import Store
+from toolkit import casestore as cs
+from toolkit.data import has_table, jlist, query
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_ROOT = Path(os.environ.get("DATA_ROOT", ROOT / "data" / "acme"))
-store = Store(os.environ.get("SUPERPOWER_DB", "superpower.db"))
+CLAIMS_DB = Path(os.environ.get("CLAIMS_DB", ROOT / "data" / "served.sqlite"))
+CASE_DB = Path(os.environ.get("CASE_DB", ROOT / "data" / "cases.sqlite"))
+SESSION_LOG = Path(os.environ.get("SESSION_LOG", ROOT / "logs" / "sessions.jsonl"))
+DATA_ROOT = Path(os.environ["DATA_ROOT"]) if os.environ.get("DATA_ROOT") else \
+    next((p for p in (ROOT / "data" / "portal", ROOT / "data" / "acme") if p.is_dir()), ROOT / "data" / "portal")
+CLAIM_TABLES = ("part", "supplier", "agreed_terms", "order_line", "goods_receipt", "shipment", "stock",
+                "production_plan", "bom")
 
 
 @asynccontextmanager
@@ -70,7 +73,10 @@ def answer(a: Answer):
         raise HTTPException(400, str(e)) from None
     return {"saved": True}
 
-CLOSED = {CaseState.resolved.value}
+HINT_CLAIMS = "No Claims yet. Run `python sync.py`, then `python pipeline.py`, then `python radar.py`."
+HINT_RADAR = "No Run-out Days yet. Run `python radar.py`."
+HINT_STATE = "No resolved order or shipment state yet. Run `python radar.py`."
+
 
 
 @app.exception_handler(ImportError)
@@ -78,19 +84,114 @@ def _not_ready(_: Request, exc: ImportError):
     return JSONResponse({"detail": f"not available yet: {exc}"}, status_code=503)
 
 
+@app.exception_handler(cs.CaseError)
+def _case_error(_: Request, exc: cs.CaseError):
+    return JSONResponse({"detail": str(exc)}, status_code=404 if isinstance(exc, cs.NotFound) else 409)
+
+
 def today() -> date:
     return date.fromisoformat(os.environ["SUPERPOWER_TODAY"]) if os.environ.get("SUPERPOWER_TODAY") else date.today()
 
 
-# raw master data the records don't carry (coordinates, safety stock) -------------
+# connections ---------------------------------------------------------------------
+def claims() -> Optional[sqlite3.Connection]:
+    """claims.sqlite read-only, or None when the pipeline has not run yet."""
+    if not CLAIMS_DB.is_file():
+        return None
+    con = sqlite3.connect(f"file:{CLAIMS_DB}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def cases_db() -> sqlite3.Connection:
+    CASE_DB.parent.mkdir(parents=True, exist_ok=True)
+    return cs.connect(str(CASE_DB))
+
+
+def rows(con, sql: str, params: tuple = ()) -> list[dict]:
+    return query(con, sql, params) if con else []
+
+
+def src(r: Optional[dict]) -> Optional[dict]:
+    """The Claim behind a row: Source File and row, linkable through /api/doc."""
+    if not r:
+        return None
+    f = r.get("src_file") or r.get("source_file")
+    return {"file": f, "row": r.get("src_row", r.get("source_row"))} if f else None
+
+
+def newest(rs: list[dict]) -> Optional[dict]:
+    return max(rs, key=lambda r: r.get("src_time") or "") if rs else None
+
+
+# reference data ------------------------------------------------------------------
+def suppliers(con) -> dict[str, dict]:
+    table = "supplier_now" if con and has_table(con, "supplier_now") else "supplier"
+    by: dict[str, list] = {}
+    for r in rows(con, f"select * from {table}"):
+        by.setdefault(r["supplier_id"], []).append(r)
+    return {k: {**newest(v), "src": src(newest(v))} for k, v in by.items()}
+
+
+def part_names(con) -> dict[str, str]:
+    out = {r["part_id"]: r["name"] for r in rows(con, "select part_id, name from part where name is not null")}
+    out.update({r["part_id"]: r["name"] for r in rows(con, "select part_id, name from run_out where name is not null")})
+    return out
+
+
+def arrival(r: dict) -> Optional[str]:
+    """run_out.next_arrival_date, or the date that leads the older free-text next_arrival column."""
+    if r.get("next_arrival_date"):
+        return str(r["next_arrival_date"])[:10]
+    m = re.match(r"\d{4}-\d{2}-\d{2}", str(r.get("next_arrival") or ""))
+    return m.group(0) if m else None
+
+
+def run_out(con) -> dict[str, dict]:
+    return {r["part_id"]: {**r, "next_arrival_date": arrival(r)} for r in rows(con, "select * from run_out")}
+
+
+def shipments(con) -> list[dict]:
+    """shipment_state, else the raw shipment Claims (one per row, not merged)."""
+    if con and has_table(con, "shipment_state"):
+        return [{**r, "carries": jlist(r.get("carries")), "src": src(r)} for r in rows(con, "select * from shipment_state")]
+    out = []
+    for r in rows(con, "select * from shipment"):
+        orders, parts = jlist(r.get("order_numbers")), jlist(r.get("part_ids")) or ["*"]
+        out.append({**r, "carries": [[o, p] for o in orders for p in parts], "src": src(r)})
+    return out
+
+
+def line_stoppers(con, ro: dict[str, dict], ships: list[dict]) -> dict[tuple, dict]:
+    """Open Order Lines whose expected arrival (shipment ETA if one carries it, else the due date) falls after
+    their Part's Run-out Day. Keyed by (order_number, part_id)."""
+    out = {}
+    for o in rows(con, "select * from order_state where status='open'"):
+        day = (ro.get(o["part_id"]) or {}).get("run_out_day")
+        etas = [s["eta"] for s in ships if s.get("eta") and any(c[0] == o["order_number"] and c[1] in (o["part_id"], "*")
+                                                               for c in s["carries"])]
+        expected = max(etas) if etas else o.get("due_date")
+        if day and expected and str(expected)[:10] > str(day)[:10]:
+            out[(o["order_number"], o["part_id"])] = {**o, "expected_arrival": str(expected)[:10],
+                                                      "expected_basis": "shipment" if etas else o.get("due_basis"),
+                                                      "run_out_day": day, "src": src(o)}
+    return out
+
+
 @lru_cache(maxsize=None)
-def _csv(name: str) -> tuple[dict, ...]:
-    """All rows of every file called `name` under the data root (e.g. each supplier's profile.csv)."""
-    rows = []
-    for p in sorted(DATA_ROOT.rglob(name)):
-        with open(p, newline="", encoding="utf-8-sig") as f:
-            rows += list(csv.DictReader(f))
-    return tuple(rows)
+def coordinates() -> tuple[dict, ...]:
+    """Every row of every CSV under the data root that has lat and lon columns (supplier profiles, sites, ports)."""
+    out = []
+    for p in sorted(DATA_ROOT.rglob("*.csv")):
+        try:
+            with open(p, newline="", encoding="utf-8-sig") as f:
+                r = csv.DictReader(f)
+                if {"lat", "lon"} <= set(r.fieldnames or ()):
+                    out += [{**row, "_file": p.relative_to(DATA_ROOT).as_posix(), "_row": i}
+                            for i, row in enumerate(r, 2)]
+        except (OSError, UnicodeDecodeError, csv.Error):
+            continue
+    return tuple(out)
 
 
 def _float(v) -> Optional[float]:
@@ -100,267 +201,314 @@ def _float(v) -> Optional[float]:
         return None
 
 
-def _ports() -> dict[str, dict]:
-    out = {r["locode"]: {"code": r["locode"], "name": r["name"], "lat": _float(r["lat"]), "lon": _float(r["lon"])}
-           for r in _csv("ports.csv")}
-    for r in _csv("sites.csv"):  # destinations may be a site id like PLT-HAM
-        out.setdefault(r["site_id"], {"code": r["site_id"], "name": r["name"], "lat": _float(r["lat"]), "lon": _float(r["lon"])})
-    return out
-
-
-def _descriptions() -> dict[str, str]:
-    d = {r["component_id"]: r["description"] for r in _csv("components.csv") if r.get("component_id")}
-    d.update({s.material_id: s.description for s in store.all(StockCover) if s.description})
-    return d
-
-
-# helpers -------------------------------------------------------------------------
-def _case_or_404(case_id: str):
-    case = store.get_case(case_id)
-    if not case:
-        raise HTTPException(404, f"no case {case_id}")
-    return case
-
-
-def _context(case_id: Optional[str] = None):
-    try:
-        from agent_factory.runner import make_context
-        ctx = make_context(store)
-    except ImportError:
-        from tools.context import ToolContext
-        from tools.email_io import make_mailer
-        ctx = ToolContext(store=store, data_root=DATA_ROOT, mailer=make_mailer(), today=today())
-    ctx.case_id = case_id
-    return ctx
-
-
-def _update_case(case_id: str, state: CaseState, fields: dict) -> dict:
-    try:
-        from tools.impl import update_case
-    except ImportError:  # ponytail: fallback until tools.impl lands; delete it then
-        case = _case_or_404(case_id)
-        if state != case.state and state not in TRANSITIONS[case.state]:
-            return {"ok": False, "error": f"{case.state.value} -> {state.value} not allowed"}
-        store.save_case(case.model_copy(update={**fields, "state": state, "updated_at": datetime.now(timezone.utc)}))
-        store.log("case_updated", case_id, state=state.value, fields=fields, by="human")
-        return {"ok": True, "data": store.get_case(case_id).model_dump(mode="json")}
-    return update_case(_context(case_id), case_id, state.value, fields)
-
-
-def _ok(res: dict) -> dict:
-    if not res.get("ok"):
-        raise HTTPException(409, res.get("error", "failed"))
-    return res
-
-
-def _pending_draft(case_id: str) -> Optional[dict]:
-    """The latest draft event wins: draft_pending means it still waits for a human."""
-    for e in store.events(case_id, limit=500):
-        if e["kind"] in ("draft_pending", "draft_approved", "email_sent"):
-            return e if e["kind"] == "draft_pending" else None
-    return None
-
-
 # cases ---------------------------------------------------------------------------
-def _row(case, suppliers, covers, desc) -> dict:
-    cover = covers.get(case.material_id)
-    sup = suppliers.get(case.supplier_id)
+def draft_of(con, case: dict) -> Optional[dict]:
+    if case["state"] != "awaiting_human" or case.get("human_reason") != "approval":
+        return None
+    mid = (case.get("pending_action") or {}).get("draft_message_id") if isinstance(case.get("pending_action"), dict) else None
+    r = con.execute("select * from message where case_id=? and status='draft' and (? is null or message_id=?) "
+                    "order by at desc limit 1", (case["case_id"], mid, mid)).fetchone()
+    return dict(r) if r else None
+
+
+def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool) -> dict:
+    part = case.get("part_id")
+    r = ro.get(part) or {}
     return {
-        **case.model_dump(mode="json", exclude={"evidence"}),
-        "supplier_name": sup.name if sup else case.supplier_id,
-        "material_description": desc.get(case.material_id),
-        "days_of_cover": cover.days_of_cover if cover else None,
-        "pending_draft": _pending_draft(case.case_id) is not None,
+        **{k: case.get(k) for k in ("case_id", "state", "human_reason", "outcome", "trigger_type", "bundle", "supplier_id",
+                                    "part_id", "order_number", "line_number", "need_date", "followup_attempts",
+                                    "next_check_at", "updated_at", "created_at")},
+        "supplier_name": (sups.get(case["supplier_id"]) or {}).get("name") or case["supplier_id"],
+        "part_name": names.get(part),
+        "run_out_day": r.get("run_out_day"),
+        "line_stopper": case["trigger_type"] == "line_stopper" or (case.get("order_number"), part) in stoppers,
+        "open_questions": questions,
+        "pending_draft": draft,
     }
+
+
+def _priority(c: dict):
+    return (c["state"] == "closed", not c["pending_draft"] and c["state"] != "awaiting_human",
+            c["run_out_day"] or c["need_date"] or "9999", c["case_id"])
 
 
 @app.get("/api/cases")
 def list_cases(state: Optional[str] = None):
-    suppliers = {s.supplier_id: s for s in store.all(Supplier)}
-    covers = {c.material_id: c for c in store.all(StockCover)}
-    desc = _descriptions()
-    cases = store.cases(state.split(",") if state else None)
-    return [_row(c, suppliers, covers, desc) for c in cases]
+    """Chase Priority: open before closed, then earliest Run-out Day."""
+    con, cl = cases_db(), claims()
+    ro, ships = run_out(cl), shipments(cl)
+    sups, names, stoppers = suppliers(cl), part_names(cl), line_stoppers(cl, ro, ships)
+    qs = dict(con.execute("select case_id, count(*) from open_question where status='open' group by case_id").fetchall())
+    sql, args = 'select * from "case"', ()
+    if state:
+        states = state.split(",")
+        sql, args = sql + f" where state in ({','.join('?' * len(states))})", tuple(states)
+    out = [summary(c, sups, names, ro, stoppers, qs.get(c["case_id"], 0), draft_of(con, c) is not None)
+           for c in map(cs.case_dict, con.execute(sql, args).fetchall())]
+    return sorted(out, key=_priority)
+
+
+def trace(con, case_id: str) -> list[dict]:
+    """The case's audit log, interleaved with what the agent said (session log)."""
+    out = [{"ts": a["ts"], "kind": "audit", "actor": a["actor"], "tool": a["tool"], "decision": a["decision"],
+            "state_before": a["state_before"], "state_after": a["state_after"], "error": a["error"],
+            "note": (a["input"] or {}).get("note") if isinstance(a["input"], dict) else None}
+           for a in cs.audit_read(con, case_id, last_n=500)]
+    if SESSION_LOG.is_file():
+        for line in SESSION_LOG.read_text(encoding="utf-8").splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("case_id") == case_id and e.get("kind") == "agent_message":
+                out.append({"ts": e["ts"], "kind": "say", "actor": f"agent:{e.get('agent_id', '')}", "note": e.get("text")})
+    return sorted(out, key=lambda e: e["ts"])
 
 
 @app.get("/api/cases/{case_id}")
 def get_case(case_id: str):
-    case = _case_or_404(case_id)
-    sup = store.get(Supplier, case.supplier_id)
-    cover = store.get(StockCover, case.material_id)
+    con, cl = cases_db(), claims()
+    case = cs.get_case(con, case_id)
+    ro, ships = run_out(cl), shipments(cl)
+    sups, names = suppliers(cl), part_names(cl)
+    o, p = case.get("order_number"), case.get("part_id")
+    order = rows(cl, "select * from order_state where order_number=? and (? is null or part_id=?)", (o, p, p))
+    if not order and cl and not has_table(cl, "order_state"):  # resolved table not built yet: newest Claim
+        order = [newest(rows(cl, "select * from order_line where order_number=? and (? is null or part_id=?)"
+                             " and (? is null or line_number=?)", (o, p, p, case.get("line_number"), case.get("line_number"))))]
+        order = [x for x in order if x]
+    stoppers = line_stoppers(cl, ro, ships)
+    questions = cs.list_questions(con, case_id)
+    draft = draft_of(con, case)
     return {
-        "case": case.model_dump(mode="json"),
-        "order_line": (ol.model_dump(mode="json") if (ol := store.get(OrderLine, f"{case.po_number}-{case.po_line}")) else None),
-        "supplier": sup.model_dump(mode="json") if sup else None,
-        "stock_cover": cover.model_dump(mode="json") if cover else None,
-        "material_description": _descriptions().get(case.material_id),
-        "messages": [m.model_dump(mode="json") for m in store.messages(case_id)],
-        "events": store.events(case_id),
-        "pending_draft": _pending_draft(case_id),
+        "case": {**summary(case, sups, names, ro, stoppers, sum(q["status"] == "open" for q in questions), draft is not None),
+                 **{k: case.get(k) for k in ("trigger_snapshot", "original_terms", "current_offer", "outcome_note",
+                                             "return_state", "closed_at", "version")}},
+        "order": {**order[0], "src": src(order[0])} if order else None,
+        "confirmations": [{**c, "src": src(c)} for c in
+                          rows(cl, "select * from order_confirmation where order_number=? and part_id=?", (o, p))],
+        "supplier": sups.get(case["supplier_id"]),
+        "run_out": ro.get(p),
+        "line_stopper": stoppers.get((o, p)),
+        "shipments": [s for s in ships if any(c[0] == o and c[1] in (p, "*") for c in s["carries"])],
+        "messages": cs.get_messages(con, case_id, last_n=500),
+        "questions": questions,
+        "candidates": cs.list_candidates(con, case_id),
+        "followups": cs.list_followups(con, case_id),
+        "draft": draft,
+        "trace": trace(con, case_id),
+        "legal": cs.legal_targets(case["state"], "human"),
+        "hint": None if cl else HINT_CLAIMS,
     }
 
 
-@app.post("/api/cases/{case_id}/run")
-def run_one(case_id: str):  # sync def: FastAPI runs it in its threadpool
-    _case_or_404(case_id)
-    from agent_factory.runner import make_context, run_case
-    return run_case(make_context, case_id)
+# human actions -------------------------------------------------------------------
+def _who(body: dict) -> str:
+    return body.get("by") or os.environ.get("BUYER", "buyer")
 
 
-@app.post("/api/run")
-def run_all(limit: Optional[int] = None):
-    from agent_factory.runner import make_context, run_cycle
-    return run_cycle(make_context, limit=limit)
+@app.post("/api/cases/{case_id}/approve")
+def approve(case_id: str, body: dict = Body(default={})):
+    """Send the held draft. actions.approve_draft re-runs the send-time checks (financial guard, sender, supplier)."""
+    con = cases_db()
+    draft = draft_of(con, cs.get_case(con, case_id))
+    if not draft:
+        raise HTTPException(404, "no draft waiting for approval")
+    from agent_factory.runner import make_manager
+    from toolkit.core import ToolContext, ToolError
+    from toolkit.tools.actions import approve_draft
+    tm = make_manager()
+    ctx = ToolContext(case_id=case_id, claims_db=tm.claims_db, case_db=tm.case_db, config=tm.config,
+                      now=tm.clock, outbox=tm.outbox)
+    try:
+        ref = approve_draft(ctx, draft["message_id"], _who(body))
+    except ToolError as e:
+        raise HTTPException(409, e.message)
+    return {"ok": True, "status": ref.status, "message_id": ref.message_id}
 
 
-def _human_for(case) -> Optional[str]:
-    """The buyer on the order line if we know their email, else the first buyer on file."""
-    people = store.all(Person)
-    ol = store.get(OrderLine, f"{case.po_number}-{case.po_line}")
-    if ol and ol.buyer:
-        for p in people:
-            if p.email and ol.buyer.lower() in (p.name.lower(), p.email.lower()):
-                return p.email
-    return next((p.email for p in people if p.email and "buyer" in p.role.lower()), None)
+def _take(con, case: dict, who: str, note: str) -> dict:
+    """A person owns the case: awaiting_human (escalation). casestore lets only agent or system enter that state,
+    so the system makes the transition on the person's behalf and the person's request is audited first."""
+    if case["state"] == "awaiting_human":
+        return case
+    cs.audit_write(con, actor=f"human:{who}", case_id=case["case_id"], tool="takeover", decision="requested",
+                   state_before=case["state"], state_after="awaiting_human", input={"note": note})
+    return cs.transition(con, case["case_id"], "awaiting_human", actor="system:takeover", human_reason="escalation",
+                         note=note or f"taken over by {who}", tool="takeover")
 
 
 @app.post("/api/cases/{case_id}/takeover")
 def takeover(case_id: str, body: dict = Body(default={})):
-    case = _case_or_404(case_id)
-    owner = body.get("owner_email") or _human_for(case)
-    res = _ok(_update_case(case_id, CaseState.escalated, {"owner_email": owner}))
-    store.log("human_takeover", case_id, owner_email=owner)
-    return res
+    con = cases_db()
+    case = cs.get_case(con, case_id)
+    if case["state"] == "closed":
+        raise HTTPException(409, "case is closed")
+    return _take(con, case, _who(body), body.get("note", ""))
 
 
 @app.post("/api/cases/{case_id}/close")
 def close(case_id: str, body: dict = Body(default={})):
-    _case_or_404(case_id)
-    fields = {"summary": body["summary"]} if body.get("summary") else {}
-    res = _ok(_update_case(case_id, CaseState.resolved, fields))
-    store.log("human_closed", case_id)
-    return res
+    con = cases_db()
+    case = cs.get_case(con, case_id)
+    if case["state"] == "closed":
+        raise HTTPException(409, "case is already closed")
+    who, outcome = _who(body), body.get("outcome", "resolved_by_human")
+    case = _take(con, case, who, "taken over to close")
+    return cs.transition(con, case_id, "closed", actor=f"human:{who}", outcome=outcome,
+                         note=body.get("note") or f"closed by {who}", tool="human_close")
 
 
-@app.post("/api/cases/{case_id}/edit")
-def edit_draft(case_id: str, body: dict = Body(...)):
-    draft = _pending_draft(case_id)
-    if not draft:
-        raise HTTPException(404, "no pending draft")
-    new = {k: body.get(k, draft.get(k)) for k in ("to", "subject", "body")}
-    store.log("draft_pending", case_id, **new, edited_by="human")
-    return _pending_draft(case_id)
+@app.post("/api/cases/{case_id}/questions/{qid}")
+def answer_case_question(case_id: str, qid: str, body: dict = Body(...)):
+    if not str(body.get("answer", "")).strip():
+        raise HTTPException(422, "answer is empty")
+    con = cases_db()
+    q = cs.answer_question(con, case_id, qid, body["answer"].strip())
+    cs.audit_write(con, actor=f"human:{_who(body)}", case_id=case_id, tool="answer_question", decision="answered",
+                   input={"qid": qid, "note": body["answer"].strip()})
+    return q
 
 
-@app.post("/api/cases/{case_id}/approve")
-def approve_draft(case_id: str):
-    draft = _pending_draft(case_id)
-    if not draft:
-        raise HTTPException(404, "no pending draft")
-    from agent_factory.runner import send_draft
-    case = _case_or_404(case_id)
-    try:
-        res = send_draft(_context(case_id), case, draft["to"], draft["subject"], draft["body"], draft.get("language"))
-    except RuntimeError as e:
-        raise HTTPException(409, str(e))
-    store.log("draft_approved", case_id, by="human")
-    return res
+@app.post("/api/cases/{case_id}/run")
+def run_one(case_id: str):  # sync def: FastAPI runs it in its threadpool
+    cs.get_case(cases_db(), case_id)
+    from agent_factory.runner import run_case
+    return run_case(case_id)
 
 
-@app.post("/api/sync")
-def sync():
-    from data_factory.loaders import run_loaders
-    counts = run_loaders(DATA_ROOT, store, use_llm=False)
-    _csv.cache_clear()
-    try:
-        from agent_factory.detect import detect_cases
-        cases = len(detect_cases(store, today()))
-    except ImportError:  # loaders still useful before detect lands
-        cases = None
-    store.log("sync", counts=counts, cases=cases)
-    return {"loaded": counts, "cases": cases}
+@app.post("/api/run")
+def run_all(limit: Optional[int] = None):
+    from agent_factory.runner import run_cycle
+    return run_cycle(limit=limit)
 
 
 @app.get("/api/events")
 def events(limit: int = 50):
-    return store.events(limit=limit)
+    con = cases_db()
+    return [dict(r) for r in con.execute("select seq, ts, case_id, actor, tool, decision, state_after from audit_log "
+                                         "order by seq desc limit ?", (limit,))]
+
+
+# data ----------------------------------------------------------------------------
+@app.get("/api/meta")
+def meta():
+    cl = claims()
+    try:
+        from toolkit.config import load_config
+        cfg = load_config(os.environ.get("CUSTOMER", "acme"))
+    except Exception:  # noqa: BLE001 - no config is fine for reading
+        cfg = {}
+    hints = [] if cl else [HINT_CLAIMS]
+    if cl and not has_table(cl, "run_out"):
+        hints.append(HINT_RADAR)
+    if cl and not has_table(cl, "order_state"):
+        hints.append(HINT_STATE)
+    return {"today": today().isoformat(), "customer": os.environ.get("CUSTOMER_NAME") or cfg.get("customer"),
+            "max_attempts": (cfg.get("followup") or {}).get("max_attempts"), "hints": hints}
+
+
+@app.get("/api/parts")
+def parts():
+    """Every Part by Run-out Day, earliest first, with its Line Stoppers."""
+    cl = claims()
+    if not cl:
+        return {"parts": [], "hint": HINT_CLAIMS}
+    if not has_table(cl, "run_out"):
+        return {"parts": [], "hint": HINT_RADAR}
+    ro, ships = run_out(cl), shipments(cl)
+    stoppers = line_stoppers(cl, ro, ships)
+    con = cases_db()
+    open_by_part = dict(con.execute("select part_id, count(*) from \"case\" where state<>'closed' group by part_id").fetchall())
+    out = [{**r, "line_stoppers": [s for (o, p), s in stoppers.items() if p == r["part_id"]],
+            "open_cases": open_by_part.get(r["part_id"], 0)} for r in ro.values()]
+    out.sort(key=lambda r: (r["run_out_day"] is None, r["run_out_day"] or "", r["part_id"]))
+    return {"parts": out, "hint": None if has_table(cl, "order_state") else HINT_STATE}
+
+
+_CLAIM = re.compile(r"^(?P<value>.*) \((?P<file>.+) row (?P<row>[^)]+)\)$")
+
+
+@app.get("/api/data")
+def data_health():
+    """The Customer's data health check: Claims per object, Conflicts, the Needs-a-Look List."""
+    cl = claims()
+    if not cl:
+        return {"tables": {}, "conflicts": [], "needs_a_look": [], "hint": HINT_CLAIMS}
+    tables = {t: cl.execute(f"select count(*) from {t}").fetchone()[0] for t in CLAIM_TABLES if has_table(cl, t)}
+    conflicts = []
+    for c in rows(cl, "select * from conflicts"):
+        parsed = [(m.groupdict() if (m := _CLAIM.match(s)) else {"value": s, "file": None, "row": None})
+                  for s in jlist(c.get("claims"))]
+        conflicts.append({**c, "claims": parsed})
+    look = [{**r, "src": src(r)} for r in rows(cl, "select * from needs_a_look order by src_file, src_row")]
+    return {"tables": tables, "conflicts": conflicts, "needs_a_look": look,
+            "hint": None if has_table(cl, "run_out") else HINT_RADAR}
 
 
 @app.get("/api/doc")
 def doc(path: str):
-    """A source document, so every Evidence.source_doc is one click away."""
-    p = (DATA_ROOT / path).resolve()
-    if not p.is_file() or not p.is_relative_to(DATA_ROOT.resolve()):
+    """A Source File, so every Claim is one click away. A sheet label like 'plan.xlsx [W51]' opens the workbook."""
+    p = (DATA_ROOT / re.sub(r" \[[^\]]*\]$", "", path)).resolve()
+    if not p.is_relative_to(DATA_ROOT.resolve()) or not p.is_file():
         raise HTTPException(404, "no such document")
     return FileResponse(p)
 
 
-# plant (3D view) -----------------------------------------------------------------
-def _progress(s: Shipment, t: date) -> Optional[float]:
-    if not (s.etd and s.eta) or s.eta <= s.etd:
-        return None
-    return max(0.0, min(1.0, (t - s.etd).days / (s.eta - s.etd).days))
-
-
+# plant (globe) -------------------------------------------------------------------
 @app.get("/api/plant")
 def plant():
-    t = today()
-    ports = _ports()
-    open_cases = [c for c in store.cases() if c.state.value not in CLOSED]
-    by_sup, by_mat = {}, {}
-    for c in open_cases:
-        by_sup[c.supplier_id] = by_sup.get(c.supplier_id, 0) + 1
-        by_mat[c.material_id] = by_mat.get(c.material_id, 0) + 1
+    cl = claims()
+    con = cases_db()
+    open_cases = [dict(r) for r in con.execute("select supplier_id, part_id, order_number from \"case\" where state<>'closed'")]
+    ro, ships = run_out(cl), shipments(cl)
+    stoppers = line_stoppers(cl, ro, ships)
+    supplier_of = {r["order_number"]: r["supplier_id"] for r in rows(cl, "select order_number, supplier_id from order_state")}
+    if not supplier_of:
+        supplier_of = {r["order_number"]: r["supplier_id"] for r in rows(cl, "select order_number, supplier_id from order_line")}
+    t = today().isoformat()
 
-    cover = {c.material_id: c.days_of_cover for c in store.all(StockCover)}
-
-    def risk(cases) -> str:
-        """Cases glow by how close their part is to running out: high < 5 days, medium < 10, low otherwise."""
-        days = [cover.get(c.material_id) for c in cases]
-        known = [d for d in days if d is not None]
-        if not cases:
+    def risk(day: Optional[str], stop: bool) -> str:
+        if stop:
+            return "high"
+        if not day:
             return "none"
-        worst = min(known) if known else None
-        return "high" if worst is not None and worst < 5 else "medium" if worst is not None and worst < 10 else "low"
+        return "medium" if (date.fromisoformat(day[:10]) - today()).days < 14 else "low"
 
-    profiles = {r["supplier_id"]: r for r in _csv("profile.csv")}
-    suppliers = []
-    for s in store.all(Supplier):
-        p = profiles.get(s.supplier_id, {})
-        suppliers.append({**s.model_dump(mode="json"), "city": p.get("city"),
-                          "lat": _float(p.get("lat")), "lon": _float(p.get("lon")),
-                          "open_cases": by_sup.get(s.supplier_id, 0),
-                          "risk": risk([c for c in open_cases if c.supplier_id == s.supplier_id])})
+    def worst(pairs) -> str:
+        levels = [risk((ro.get(p) or {}).get("run_out_day"), (o, p) in stoppers) for o, p in pairs]
+        return next((lv for lv in ("high", "medium", "low") if lv in levels), "none")
 
-    shipments = []
-    for s in store.all(Shipment):
-        mine = [c for c in open_cases if c.material_id in s.material_ids]
-        shipments.append({**s.model_dump(mode="json"), "origin_port": ports.get(s.origin),
-                          "destination_port": ports.get(s.destination), "progress": _progress(s, t),
-                          "open_cases": len(mine), "risk": risk(mine)})
-
-    safety = {}  # stock_snapshot.csv safety_stock is in units, one value per material
-    for r in _csv("stock_snapshot.csv"):
-        if (v := _float(r.get("safety_stock"))) is not None:
-            safety[r["material_id"]] = v
-    desc = _descriptions()
-    stock = []
-    for c in store.all(StockCover):
-        ss = safety.get(c.material_id)
-        stock.append({**c.model_dump(mode="json"), "description": c.description or desc.get(c.material_id),
-                      "safety_qty": ss, "safety_days": ss / c.daily_need if ss is not None and c.daily_need else None,
-                      "open_cases": by_mat.get(c.material_id, 0)})
-    stock.sort(key=lambda x: (x["days_of_cover"] is None, x["days_of_cover"] or 0))
-
-    site = next((r for r in _csv("sites.csv") if r.get("type") == "plant"), None)
+    coords = coordinates()
+    by_sup = {r["supplier_id"]: r for r in coords if r.get("supplier_id")}
+    site = next((r for r in coords if any(str(v).strip().lower() == "plant" for v in r.values())), None)
+    out_sup = []
+    for sid, s in suppliers(cl).items():
+        c = by_sup.get(sid, {})
+        mine = [(x["order_number"], x["part_id"]) for x in open_cases if x["supplier_id"] == sid]
+        out_sup.append({"supplier_id": sid, "name": s.get("name") or sid, "country": s.get("country"),
+                        "language": s.get("language"), "email": s.get("email"), "city": c.get("city"),
+                        "lat": _float(c.get("lat")), "lon": _float(c.get("lon")), "src": s.get("src"),
+                        "coord_src": {"file": c["_file"], "row": c["_row"]} if c else None,
+                        "open_cases": len(mine), "risk": worst(mine)})
+    out_ship = []
+    for s in ships:
+        pairs = [tuple(c[:2]) for c in s["carries"]]
+        sids = sorted({supplier_of.get(o) for o, _ in pairs} - {None})
+        out_ship.append({"reference": s.get("reference"), "shipment_id": s.get("shipment_id"), "eta": s.get("eta"),
+                         "eta_prev": s.get("eta_prev"), "status": s.get("status"), "carries": pairs,
+                         "supplier_id": sids[0] if sids else None, "src": s["src"],
+                         "arrived": bool(s.get("eta") and str(s["eta"])[:10] <= t and
+                                         re.search(r"arriv|deliver|receiv", str(s.get("status") or ""), re.I)),
+                         "risk": worst([(o, p) for o, p in pairs if p != "*"] or
+                                       [(o, x["part_id"]) for o, _ in pairs for x in open_cases if x["order_number"] == o])})
     return {
-        "today": t.isoformat(),
-        "plant": {"id": site["site_id"], "name": site["name"], "city": site["city"],
-                  "lat": _float(site["lat"]), "lon": _float(site["lon"])} if site else None,
-        "ports": list(ports.values()),
-        "suppliers": suppliers,
-        "shipments": shipments,
-        "stock": stock,
+        "today": t,
+        "plant": {"name": site.get("name"), "city": site.get("city"), "lat": _float(site["lat"]), "lon": _float(site["lon"]),
+                  "src": {"file": site["_file"], "row": site["_row"]}} if site else None,
+        "suppliers": out_sup,
+        "shipments": out_ship,
+        "hint": None if cl else HINT_CLAIMS,
     }
 
 

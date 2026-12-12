@@ -1,4 +1,4 @@
-"""Turn a Customer's tables into Claims: data/portal/** (every CSV, every spreadsheet sheet) -> data/claims.sqlite.
+"""Turn a Customer's files into Claims: data/portal/** (every CSV, spreadsheet sheet and PDF) -> data/claims.sqlite.
 
     python pipeline.py
 
@@ -7,7 +7,8 @@ name). A Layout without a Recipe goes to the AI: it drafts one from the header a
 draft to every row, and the AI checks its draft against that evidence and against the Customer's other tables.
 What the evidence proves is accepted; what it cannot prove becomes a question in the terminal, and until a person
 answers, the uncertain part is not used. Then every row is read strictly: a value that does not fit its Recipe
-goes to the Needs-a-Look List with the reason. It is never guessed.
+goes to the Needs-a-Look List with the reason. It is never guessed. PDFs are read once by the AI (documents.py).
+Claims of each business object go to table claim_<object>; radar.py writes the resolved tables next to them.
 """
 import csv
 import hashlib
@@ -24,6 +25,7 @@ from pathlib import Path
 import openpyxl
 from pydantic import BaseModel
 
+import documents
 import sync
 
 ROOT = Path(__file__).resolve().parent
@@ -92,6 +94,19 @@ OBJECTS = {
         "product_id": ("id", True, "finished product"),
         "units_per_week": ("number", False, "planned output per week"),
         "units_per_day": ("number", False, "planned output per production day"),
+    },
+    "order_confirmation": {
+        "order_number": ("id", True, "purchase order the supplier confirms"),
+        "line_number": ("id", False, "line within the order"),
+        "part_id": ("id", False, "the Customer's part number, when the confirmation writes it"),
+        "supplier_part_number": ("text", False, "the supplier's own number for the part"),
+        "confirmed_date": ("date", False, "delivery date the supplier confirms"),
+        "confirmed_qty": ("number", False, "quantity the supplier confirms"),
+        "confirmed_price": ("number", False, "price per unit the supplier confirms"),
+        "currency": ("text", False, "currency of the price"),
+        "drawing_rev": ("text", False, "drawing or revision index"),
+        "language": ("text", False, "language the confirmation is written in"),
+        "received_at": ("date", False, "date of the confirmation"),
     },
     "bom": {
         "product_id": ("id", True, "finished product"),
@@ -635,7 +650,7 @@ def build(source=DATA / "portal", out=DATA):
     con = sqlite3.connect(db)
     src = ["src_file", "src_row", "src_time"]
     for o, fs in OBJECTS.items():
-        con.execute(f"create table {o} ({', '.join([*fs, *src])})")
+        con.execute(f"create table claim_{o} ({', '.join([*fs, *src])})")
     con.execute("create table needs_a_look (src_file, src_row, object, reason)")
     changed = last_changed(source)
     unread = [(label, "no Recipe yet: not read") for label, _, rows in found if rows and find_recipe(rows, recipes)[0] is None]
@@ -663,11 +678,27 @@ def build(source=DATA / "portal", out=DATA):
                             (label, None, obj, f"{len(bad)} of {len(ok) + len(bad)} rows failed: file left out"))
                 continue
             fs = list(OBJECTS[obj])
-            con.executemany(f"insert into {obj} values ({', '.join('?' * (len(fs) + 3))})",
+            con.executemany(f"insert into claim_{obj} values ({', '.join('?' * (len(fs) + 3))})",
                             [[c.get(k) for k in fs] + [label, c["_row"], when] for c in ok])
             con.executemany("insert into needs_a_look values (?,?,?,?)", [(label, i, o, why) for i, o, why in bad])
+
+    # Documents: what each PDF is, and the Claims of every Order Confirmation, page by page.
+    con.execute("create table document (src_file, fingerprint, kind, language)")
+    fs = list(OBJECTS["order_confirmation"])
+    for rel, path, sha, doc in documents.read_all(source, out, ai):
+        if isinstance(doc, Exception):
+            print(f"  ! WARNING {rel}: not read ({doc}); tried again next run")
+            con.execute("insert into needs_a_look values (?,?,?,?)", (rel, None, "order_confirmation", f"document not read: {doc}"))
+            continue
+        con.execute("insert into document values (?,?,?,?)", (rel, sha, doc.kind, doc.language))
+        ok, bad = documents.claims(doc)
+        when = changed(rel, path)
+        con.executemany(f"insert into claim_order_confirmation values ({', '.join('?' * (len(fs) + 3))})",
+                        [[c.get(k) for k in fs] + [rel, c["_row"], when] for c in ok])
+        con.executemany("insert into needs_a_look values (?,?,?,?)", [(rel, i, "order_confirmation", why) for i, why in bad])
     con.commit()
-    counts = {o: con.execute(f"select count(*) from {o}").fetchone()[0] for o in [*OBJECTS, "needs_a_look"]}
+    counts = {o: con.execute(f"select count(*) from claim_{o}").fetchone()[0] for o in OBJECTS}
+    counts |= {t: con.execute(f"select count(*) from {t}").fetchone()[0] for t in ("document", "needs_a_look")}
     con.close()
     print("Claims:", ", ".join(f"{k} {v}" for k, v in counts.items()))
     if unread:

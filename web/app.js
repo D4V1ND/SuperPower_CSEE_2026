@@ -1,22 +1,25 @@
-// Case board, case detail, top bar. Every number on screen comes from /api.
+// Case board, case detail, Data view, top bar. Every value on screen comes from /api and keeps its Claim source.
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-const MAX_ATTEMPTS = 5;
 
-const REASON = { missing_confirmation: "No confirmation", date_slip: "Date slip", no_shipment: "No Shipment",
-  past_due: "Past due", doc_mismatch: "Confirmation differs" };
-const STATE = { open: "Open", review: "In review", contacted: "Chased", follow_up: "Follow-up", parsed: "Reply read",
-  escalated: "Escalated", resolved: "Resolved" };
+const TRIGGER = { line_stopper: "Line Stopper", late_confirmation: "No confirmation", shipment_delay: "Shipment late",
+  price_diff: "Price differs", qty_diff: "Quantity differs", data_mismatch: "Data mismatch" };
+const STATE = { opened: "Opened", awaiting_reply: "Waiting for reply", reply_received: "Reply in", sourcing: "Sourcing",
+  awaiting_human: "With a person", closed: "Closed" };
+const HUMAN = { approval: "Approve draft", question: "Answer question", escalation: "Escalated" };
+const OUTCOME = { confirmed_as_agreed: "Confirmed as agreed", conditions_accepted: "Conditions accepted",
+  alternative_supplier_committed: "Other Supplier", resolved_by_human: "Resolved by a person", superseded: "Superseded", abandoned: "Abandoned" };
+const open = (c) => c.state !== "closed";
 const VIEWS = {
   drafts: { title: "Drafts to approve", short: "Drafts", test: (c) => c.pending_draft },
-  escalated: { title: "Escalated to a person", short: "Escalated", test: (c) => c.state === "escalated" },
-  critical: { title: "Cover under 5 days", short: "Under 5 d", test: (c) => c.state !== "resolved" && c.days_of_cover != null && c.days_of_cover < 5 },
-  active: { title: "Active cases", short: "Active", test: (c) => c.state !== "resolved" },
-  resolved: { title: "Resolved", short: "Resolved", test: (c) => c.state === "resolved" },
+  human: { title: "Waiting for a person", short: "With you", test: (c) => c.state === "awaiting_human" && !c.pending_draft },
+  stoppers: { title: "Line Stoppers", short: "Stoppers", test: (c) => open(c) && c.line_stopper },
+  active: { title: "Open cases", short: "Open", test: open },
+  closed: { title: "Closed", short: "Closed", test: (c) => !open(c) },
 };
 
-const ui = { cases: null, error: null, view: "active", selected: null, cursor: null, supplier: null, today: null,
-  plantLoaded: false, justSent: false, editing: false };
+const ui = { cases: null, error: null, view: "active", selected: null, cursor: null, supplier: null,
+  meta: { today: null, hints: [], max_attempts: null }, plantLoaded: false, justSent: false, tab: "detail" };
 
 export async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
@@ -31,7 +34,7 @@ function toast(text, err = false) {
   clearTimeout(toast.h); toast.h = setTimeout(() => (t.hidden = true), err ? 6000 : 3200);
 }
 
-const fmtDate = (iso) => iso ? new Date(iso.length === 10 ? iso + "T12:00:00" : iso)
+export const fmtDate = (iso) => iso ? new Date(String(iso).length === 10 ? iso + "T12:00:00" : iso)
   .toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "–";
 const fmtTime = (iso) => iso ? new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "–";
 const ago = (iso) => {
@@ -39,26 +42,35 @@ const ago = (iso) => {
   return s < 60 ? "just now" : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 86400 ? `${Math.round(s / 3600)}h ago` : fmtDate(iso);
 };
 const num = (v) => v == null ? "–" : Number(v).toLocaleString("en-GB", { maximumFractionDigits: 2 });
-const label = (s) => String(s).replaceAll("_", " ");
+const label = (s) => String(s ?? "").replaceAll("_", " ");
 const sentence = (s) => label(s).replace(/^./, (c) => c.toUpperCase());
-export const coverRisk = (d) => (d == null ? "none" : d < 5 ? "high" : d < 10 ? "medium" : "low");
-const coverPill = (c) => {
-  if (c.run_out_day) return `<span class="pill ${c.line_stopper ? "high" : coverRisk(c.days_of_cover)}" title="Run-out Day">${fmtDate(c.run_out_day)}</span>`;
-  return c.days_of_cover == null ? `<span class="pill none" title="The Production Plan needs none of this Part">–</span>`
-    : `<span class="pill ${coverRisk(c.days_of_cover)}" title="Days of cover at today's Stock">${c.days_of_cover.toFixed(1)} d</span>`;
+export const daysTo = (iso) => iso && ui.meta.today ? Math.round((new Date(iso.slice(0, 10)) - new Date(ui.meta.today)) / 864e5) : null;
+// Line Stopper first, then how soon the Part runs out
+export const runOutRisk = (day, stopper) => stopper ? "high" : day == null ? "none" : daysTo(day) < 14 ? "medium" : "low";
+const runOutPill = (c) => c.run_out_day
+  ? `<span class="pill ${runOutRisk(c.run_out_day, c.line_stopper)}" title="Run-out Day${c.line_stopper ? " · Line Stopper" : ""}">${fmtDate(c.run_out_day)}</span>`
+  : `<span class="pill none" title="No Run-out Day: read the note on the Part">–</span>`;
+const tries = (n) => {
+  const max = ui.meta.max_attempts;
+  if (!max) return `<span class="tries"><b>${n}</b></span>`;
+  return `<span class="tries" title="${n} of ${max} follow-ups">${Array.from({ length: max },
+    (_, i) => `<i class="${i < n ? "on" : ""}"></i>`).join("")}<b>${n}/${max}</b></span>`;
 };
-const tries = (n) => `<span class="tries" title="${n} of ${MAX_ATTEMPTS} attempts">${Array.from({ length: MAX_ATTEMPTS },
-  (_, i) => `<i class="${i < n ? "on" : ""}"></i>`).join("")}<b>${n}/${MAX_ATTEMPTS}</b></span>`;
-const stateTag = (s) => `<span class="state ${esc(s)}">${esc(STATE[s] || label(s))}</span>`;
-const reasonChip = (r) => `<span class="chip">${esc(REASON[r] || label(r))}</span>`;
+const stateTag = (c) => `<span class="state ${esc(c.state)} ${esc(c.human_reason || "")}">${esc(c.state === "awaiting_human"
+  ? HUMAN[c.human_reason] || STATE.awaiting_human : c.state === "closed" ? OUTCOME[c.outcome] || "Closed" : STATE[c.state] || label(c.state))}</span>`;
+const triggerChip = (c) => `<span class="chip ${c.trigger_type === "line_stopper" ? "stop" : ""}">${esc(TRIGGER[c.trigger_type] || label(c.trigger_type))}</span>`;
+// a Claim's source: file and row, opened through /api/doc
+export const srcLink = (s, text) => s?.file
+  ? `<a class="src" href="/api/doc?path=${encodeURIComponent(s.file)}" target="_blank" rel="noopener" title="Open the Source File">${esc(text || `${s.file}${s.row != null ? ` · row ${s.row}` : ""}`)}</a>`
+  : "";
 
 function nextAction(c) {
   if (c.pending_draft) return `<span class="next accent">Approve draft</span>`;
-  if (c.state === "escalated") return `<span class="next">With ${esc((c.owner_email || "a buyer").split("@")[0].replace(/\.acme$/, ""))}</span>`;
-  if (c.state === "resolved") return `<span class="next dim">–</span>`;
-  if (c.state === "review") return `<span class="next">Reviewing draft</span>`;
-  if (c.next_action_at) return `<span class="next">Follow up ${fmtDate(c.next_action_at)}</span>`;
-  return `<span class="next">${c.attempts ? "Chase again" : "First chase"}</span>`;
+  if (c.state === "awaiting_human") return `<span class="next accent">${esc(c.open_questions ? "Answer question" : "Your call")}</span>`;
+  if (c.state === "closed") return `<span class="next dim">–</span>`;
+  if (c.next_check_at) return `<span class="next">Check ${fmtDate(c.next_check_at)}</span>`;
+  if (c.state === "reply_received") return `<span class="next">Read reply</span>`;
+  return `<span class="next">${c.followup_attempts ? "Chase again" : "First chase"}</span>`;
 }
 
 // ---- board ---------------------------------------------------------------
@@ -75,9 +87,9 @@ function renderAttention() {
       <span class="n">${ui.cases ? n[k] : "–"}</span><span class="l">${VIEWS[k].title}</span><span class="ls">${VIEWS[k].short}</span><span class="s">${sub}</span></button>`;
   $("#attention").innerHTML =
     tile("drafts", "Waiting for your OK to send", n.drafts ? "accent" : "") +
-    tile("escalated", "A person owns these now", n.escalated ? "warn" : "") +
-    tile("critical", "Parts that run short first", n.critical ? "high" : "") +
-    tile("active", `${n.resolved} resolved`);
+    tile("human", "Questions and escalations", n.human ? "warn" : "") +
+    tile("stoppers", "Arrive after the Run-out Day", n.stoppers ? "high" : "") +
+    tile("active", `${n.closed} closed`);
 }
 
 function visibleRows() {
@@ -85,6 +97,8 @@ function visibleRows() {
   if (ui.supplier) rows = rows.filter((c) => c.supplier_id === ui.supplier.id);
   return rows;
 }
+
+const hintHtml = (h) => esc(h).replace(/`([^`]+)`/g, "<code>$1</code>");
 
 function renderBoard() {
   $("#board-title").textContent = VIEWS[ui.view].title;
@@ -101,27 +115,28 @@ function renderBoard() {
   if (!rows.length) {
     box.innerHTML = `<div class="state-msg">${ui.cases.length
       ? `<b>Nothing here</b><span>${ui.supplier ? `No ${esc(VIEWS[ui.view].title.toLowerCase())} for ${esc(ui.supplier.name)}.` : "No case matches this view."}</span>`
-      : `<b>No cases yet</b><span>Sync Acme's data to find the Order Lines that need chasing.</span><button class="btn primary" data-sync>Sync data</button>`}</div>`;
+      : `<b>No cases yet</b>${ui.meta.hints.length ? ui.meta.hints.map((h) => `<span>${hintHtml(h)}</span>`).join("")
+        : `<span>Run a cycle: the Supplier Chaser opens a case for every Order Line that needs chasing.</span><button class="btn primary" data-run>Run cycle</button>`}`}</div>`;
     return;
   }
-  const rank = new Map(ui.cases.filter((c) => c.state !== "resolved").map((c, i) => [c.case_id, i + 1]));
+  const rank = new Map(ui.cases.filter(open).map((c, i) => [c.case_id, i + 1]));
   if (!rows.some((c) => c.case_id === ui.cursor)) ui.cursor = rows[0].case_id;
   box.innerHTML = rows.map((c) => `
     <div class="row ${c.case_id === ui.selected ? "sel" : ""} ${c.case_id === ui.cursor ? "cur" : ""} ${c.pending_draft ? "draft" : ""}" data-id="${esc(c.case_id)}">
       <span class="rank">${rank.get(c.case_id) ?? ""}</span>
-      ${reasonChip(c.reason)}
+      ${triggerChip(c)}
       <span class="cell strong">${esc(c.supplier_name)}</span>
-      <span class="cell"><span class="part">${esc(c.material_description || c.material_id)}</span><span class="sub">PO ${esc(c.po_number)}/${esc(c.po_line)} · ${esc(c.material_id)}</span></span>
-      <span class="r">${coverPill(c)}</span>
-      ${tries(c.attempts)}
+      <span class="cell"><span class="part">${esc(c.part_name || c.part_id || "–")}</span><span class="sub">${c.order_number ? `Order ${esc(c.order_number)}${c.line_number ? `/${esc(c.line_number)}` : ""} · ` : ""}${esc(c.part_id || "")}</span></span>
+      <span class="r">${runOutPill(c)}</span>
+      ${tries(c.followup_attempts)}
       ${nextAction(c)}
-      ${stateTag(c.state)}
+      ${stateTag(c)}
     </div>`).join("");
 }
 
 $("#cases").addEventListener("click", (e) => {
   if (e.target.closest("[data-retry]")) return refresh();
-  if (e.target.closest("[data-sync]")) return $("#sync").click();
+  if (e.target.closest("[data-run]")) return $("#run").click();
   const row = e.target.closest(".row[data-id]");
   if (row) openCase(row.dataset.id);
 });
@@ -135,7 +150,7 @@ $("#filter").addEventListener("click", () => { ui.supplier = null; renderBoard()
 
 export function filterSupplier(id, name) {
   ui.supplier = { id, name };
-  if (ui.view === "resolved") ui.view = "active";
+  if (ui.view === "closed") ui.view = "active";
   renderAttention(); renderBoard();
 }
 
@@ -157,49 +172,43 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ---- detail --------------------------------------------------------------
-const docLinks = (src) => String(src).split(/,\s*/).map((s) => s.startsWith("email:")
-  ? `<a class="src" href="#" data-msg="${esc(s.slice(6))}">email ${esc(s.slice(6))}</a>`
-  : `<a class="src" href="/api/doc?path=${encodeURIComponent(s)}" target="_blank" rel="noopener">${esc(s)}</a>`).join("");
 const fact = (l, v, cls = "") => `<div class="fact ${cls}"><div class="l">${esc(l)}</div><div class="v">${v}</div></div>`;
-const section = (title, count, body) => `<section class="sec"><div class="sec-head">${title}${count != null ? ` <span class="muted">${count}</span>` : ""}</div>${body}</section>`;
+const section = (title, count, body, extra = "") => `<section class="sec"><div class="sec-head">${title}${count != null ? ` <span class="muted">${count}</span>` : ""}${extra ? `<span class="sec-src">${extra}</span>` : ""}</div>${body}</section>`;
 const empty = (t) => `<div class="note">${t}</div>`;
 
 function splitBody(body) {
-  const [native, english] = String(body).split(/\n?-{2,}\s*English version\s*-{2,}\n?/i);
+  const [native, english] = String(body ?? "").split(/\n?-{2,}\s*English version\s*-{2,}\n?/i);
   return english == null ? { native, english: null } : { native: native.trim(), english: english.trim() };
 }
-const bodyHtml = (body, lang) => {
+const bodyHtml = (body) => {
   const { native, english } = splitBody(body);
   if (!english) return `<div class="body">${esc(native)}</div>`;
   return `<div class="body">${esc(native)}</div><div class="body en"><span class="tag">English copy</span>${esc(english)}</div>`;
 };
 const lang = (l) => l ? `<span class="lang">${esc(l)}</span>` : "";
 
-function ask(c, ol, s) {
-  const po = `PO ${c.po_number}/${c.po_line}`;
+function ask(c, s) {
+  const order = c.order_number ? `Order ${c.order_number}${c.line_number ? `/${c.line_number}` : ""}` : "the order";
   const who = esc(s?.name || c.supplier_id);
   return {
-    missing_confirmation: `${who} confirms ${po} in writing: delivery date, quantity and price.`,
-    date_slip: `${who} pulls the promised date for ${po}${ol?.promised_date ? ` (${fmtDate(ol.promised_date)})` : ""} back to the requested ${ol?.requested_date ? fmtDate(ol.requested_date) : "date"}, or commits to a firm date.`,
-    no_shipment: `${who} books the Shipment for ${po} and sends its departure and arrival dates.`,
-    past_due: `${who} delivers ${po}, which is past due, and says when it ships.`,
-    doc_mismatch: `${who} corrects the Order Confirmation for ${po} so it matches the order.`,
-  }[c.reason] || esc(c.summary);
+    line_stopper: `${who} brings ${order} forward so it arrives before the Run-out Day${c.run_out_day ? ` (${fmtDate(c.run_out_day)})` : ""}, or names a firm earlier date.`,
+    late_confirmation: `${who} confirms ${order} in writing: date, quantity and price.`,
+    shipment_delay: `${who} gives a firm new arrival date for the Shipment on ${order}.`,
+    price_diff: `${who} corrects the price on ${order} to the Agreed Terms.`,
+    qty_diff: `${who} confirms the full quantity on ${order}, or says when the rest follows.`,
+    data_mismatch: `Find out which source is right for ${order}.`,
+  }[c.trigger_type] || "";
 }
 
-function eventLine(e) {
-  const { ts, case_id, kind, ...r } = e;
+function traceLine(e) {
+  if (e.kind === "say") return { k: "Agent said", d: esc(e.note) };
   const bits = [];
-  if (r.to) bits.push(`to ${esc(r.to)}`);
-  if (r.subject) bits.push(`“${esc(r.subject)}”`);
-  if (r.state) bits.push(`state ${esc(STATE[r.state] || r.state)}`);
-  if (r.spec) bits.push(`${esc(r.spec)} agent`);
-  if (r.owner_email) bits.push(`owner ${esc(r.owner_email)}`);
-  if (r.error) bits.push(`<span class="err">${esc(r.error)}</span>`);
-  if (r.fields && Object.keys(r.fields).length) bits.push(esc(Object.entries(r.fields).map(([k, v]) => `${k} ${v}`).join(", ")));
-  if (r.edited_by) bits.push(`edited by ${esc(r.edited_by)}`);
-  if (r.by) bits.push(`by ${esc(r.by)}`);
-  return bits.join(" · ");
+  if (e.state_before !== e.state_after && e.state_after) bits.push(`${esc(STATE[e.state_before] || e.state_before || "new")} → ${esc(STATE[e.state_after] || e.state_after)}`);
+  if (e.decision && !["transition", "allowed"].includes(e.decision)) bits.push(esc(label(e.decision)));
+  if (e.note) bits.push(`“${esc(e.note)}”`);
+  if (e.error) bits.push(`<span class="err">${esc(e.error)}</span>`);
+  bits.push(`<span class="who">${esc(e.actor)}</span>`);
+  return { k: sentence(e.tool || "event"), d: bits.join(" · ") };
 }
 
 function detailSkeleton() {
@@ -209,7 +218,6 @@ function detailSkeleton() {
 async function openCase(id) {
   const first = ui.selected !== id;
   ui.selected = id; ui.cursor = id;
-  if (first) ui.editing = false;
   showTab("detail");
   renderBoard();
   if (first) $("#detail").innerHTML = detailSkeleton();
@@ -224,101 +232,116 @@ async function openCase(id) {
 }
 
 function renderDetail(d) {
-  const { case: c, order_line: ol, supplier: s, stock_cover: sc, messages, events, pending_draft: draft } = d;
-  const rank = (ui.cases || []).filter((x) => x.state !== "resolved").findIndex((x) => x.case_id === c.case_id) + 1;
-  const closed = c.state === "resolved";
-  const arrival = ol?.promised_date || ol?.requested_date;
-  let lasts = null;
-  if (sc?.days_of_cover != null && ui.today) {
-    const t = new Date(ui.today + "T12:00:00"); t.setDate(t.getDate() + Math.floor(sc.days_of_cover));
-    lasts = t.toISOString().slice(0, 10);
-  }
-  const late = lasts && arrival && arrival > lasts;
-  const newestOut = [...messages].reverse().find((m) => m.direction === "out")?.message_id;
+  const { case: c, order: o, supplier: s, run_out: ro, line_stopper: ls, shipments, confirmations, messages, questions,
+    candidates, draft, trace } = d;
+  const rank = (ui.cases || []).filter(open).findIndex((x) => x.case_id === c.case_id) + 1;
+  const closed = c.state === "closed";
+  const newestOut = [...messages].reverse().find((m) => m.direction === "out" && m.status !== "draft")?.message_id;
+  const openQs = questions.filter((q) => q.status === "open");
 
   $("#detail").innerHTML = `<div class="detail">
     <header class="d-head">
-      <div class="crumbs">PO ${esc(c.po_number)}/${esc(c.po_line)}${rank ? ` · Chase Priority #${rank}` : ""} · score ${c.priority.toFixed(2)}</div>
-      <h1>${esc(s?.name || c.supplier_id)}<span class="sep">/</span><span class="part">${esc(d.material_description || c.material_id)}</span></h1>
-      <div class="meta">${reasonChip(c.reason)}${stateTag(c.state)}${tries(c.attempts)}
-        ${c.next_action_at ? `<span class="muted">next ${fmtTime(c.next_action_at)}</span>` : ""}
-        ${c.owner_email ? `<span class="muted">owner ${esc(c.owner_email)}</span>` : ""}</div>
+      <div class="crumbs">${c.order_number ? `Order ${esc(c.order_number)}${c.line_number ? `/${esc(c.line_number)}` : ""} · ` : ""}${rank ? `Chase Priority #${rank} · ` : ""}${esc(c.case_id)} · ${esc(label(c.bundle))}</div>
+      <h1>${esc(s?.name || c.supplier_id)}<span class="sep">/</span><span class="part">${esc(c.part_name || c.part_id || "")}</span></h1>
+      <div class="meta">${triggerChip(c)}${stateTag(c)}${tries(c.followup_attempts)}
+        ${c.next_check_at ? `<span class="muted">next check ${fmtTime(c.next_check_at)}</span>` : ""}
+        ${c.need_date ? `<span class="muted">needed by ${fmtDate(c.need_date)}</span>` : ""}</div>
       <div class="controls">
         <button class="btn primary" data-act="run" ${closed ? "disabled" : ""}>Run agent</button>
-        <button class="btn" data-act="takeover" ${closed || c.state === "escalated" ? "disabled" : ""}>Take over</button>
+        <button class="btn" data-act="takeover" ${closed || c.state === "awaiting_human" ? "disabled" : ""}>Take over</button>
         <button class="btn ghost" data-act="close" ${closed ? "disabled" : ""}>Close case</button>
       </div>
     </header>
 
-    ${late ? `<div class="alert"><b>Arrives after the Stock runs out.</b> Today's Stock lasts until ${fmtDate(lasts)}; the order is due ${fmtDate(arrival)}.</div>` : ""}
+    ${d.hint ? `<div class="alert soft">${hintHtml(d.hint)}</div>` : ""}
+    ${ls ? `<div class="alert"><b>Line Stopper.</b> Expected ${fmtDate(ls.expected_arrival)} (${esc(label(ls.expected_basis || "due date"))}), after the Run-out Day ${fmtDate(ls.run_out_day)}. ${srcLink(ls.src)}</div>` : ""}
+    ${closed ? `<div class="alert ok"><b>${esc(OUTCOME[c.outcome] || "Closed")}.</b> ${esc(c.outcome_note || "")}</div>` : ""}
 
-    ${section("The ask", null, `<p class="ask">${ask(c, ol, s)}</p>${c.summary ? `<p class="why">${esc(c.summary)}</p>` : ""}`)}
+    ${section("The ask", null, `<p class="ask">${ask(c, s)}</p>`)}
 
-    ${draft ? section(`Draft waiting for approval`, null, `
+    ${openQs.length ? section("Questions for you", openQs.length, openQs.map((q) => `
+      <form class="question" data-qid="${esc(q.qid)}"><p>${esc(q.text)}</p><div class="answer-row">
+        <input name="answer" placeholder="Your answer" aria-label="Answer" autocomplete="off"><button class="btn primary">Answer</button></div>
+        <span class="muted small">asked ${fmtTime(q.asked_at)}</span></form>`).join("")) : ""}
+
+    ${draft ? section("Draft waiting for approval", null, `
       <div class="draft-card">
-        <div class="mhead"><span class="dir out">Draft</span><span class="subj">${esc(draft.subject)}</span>${lang(draft.language)}<span class="addr">to ${esc(draft.to)}</span></div>
-        ${ui.editing ? `<div class="edit"><input id="d-subj" value="${esc(draft.subject)}" aria-label="Subject"><textarea id="d-body" aria-label="Body">${esc(draft.body)}</textarea></div>`
-          : bodyHtml(draft.body, draft.language)}
-        <div class="mfoot">${draft.edited_by ? `<span class="muted">edited by ${esc(draft.edited_by)}</span>` : `<span class="muted">Written by the agent, passed review</span>`}
-          ${ui.editing ? `<button class="btn ghost" data-act="cancel-edit">Cancel</button><button class="btn" data-act="edit">Save draft</button>`
-            : `<button class="btn ghost" data-act="start-edit">Edit</button><button class="btn primary" data-act="approve">Approve and send</button>`}</div>
+        <div class="mhead"><span class="dir out">Draft</span><span class="subj">${esc(draft.subject)}</span><span class="addr">to ${esc(s?.email || c.supplier_id)}</span></div>
+        ${bodyHtml(draft.body_text)}
+        <div class="mfoot"><span class="muted">Written by the agent. Send-time checks run again when you approve.</span>
+          <button class="btn primary" data-act="approve">Approve and send</button></div>
       </div>`) : ""}
 
-    ${section("Order Line and Stock", null, `<div class="facts">
-      ${ol ? fact("Quantity", num(ol.quantity)) + fact("Unit price", ol.unit_price != null ? `${num(ol.unit_price)} <span class="muted">${esc(ol.currency || "")}</span>` : "–")
-        + fact("Requested", fmtDate(ol.requested_date)) + fact("Promised", fmtDate(ol.promised_date), late ? "bad" : "")
-        + fact("Ordered", fmtDate(ol.order_date)) + fact("Buyer", esc(ol.buyer || "–")) : fact("Order Line", "not in the store")}
-      ${sc ? fact("Days of cover", coverPill(sc)) + fact("Usable Stock", num(sc.usable_qty)) + fact("Daily need", num(sc.daily_need))
-        + fact("Inbound", sc.inbound.length ? sc.inbound.map(esc).join("<br>") : "none") : ""}
-      ${s ? fact("Contact", `${esc(s.contact_name)}<div class="muted small ell" title="${esc(s.contact_email)}">${esc(s.contact_email)}</div>`) + fact("Language", lang(s.language))
-        + fact("Lead time", s.lead_time_days != null ? `${s.lead_time_days} d` : "–") + fact("Incoterm", esc(s.incoterm || "–")) : ""}
-    </div>`)}
+    ${section("Order Line", null, o ? `<div class="facts">
+      ${fact("Ordered", num(o.ordered_qty ?? o.quantity)) + fact("Open", num(o.open_qty)) + fact("Received", num(o.received_qty))
+        + fact("Unit price", o.unit_price != null ? `${num(o.unit_price)} <span class="muted">${esc(o.currency || "")}</span>` : "–")
+        + fact("Requested", fmtDate(o.requested_date)) + fact("Promised", fmtDate(o.promised_date), ls && o.due_basis === "promised" ? "bad" : "")
+        + (o.confirmed_date ? fact("Confirmed", fmtDate(o.confirmed_date)) : "")
+        + fact("Counted on", `${fmtDate(o.due_date)}${o.due_basis ? ` <span class="muted">${esc(label(o.due_basis))}</span>` : ""}`)
+        + fact("Status", esc(label(o.status)))}
+    </div>` : empty("This Order Line is not in the Claims."), srcLink(o?.src))}
 
-    ${section("Thread", messages.length, messages.length ? `<div class="thread">${messages.map((m) => `
+    ${section("Run-out", null, ro ? `<div class="facts">
+      ${fact("Run-out Day", ro.run_out_day ? `${runOutPill({ run_out_day: ro.run_out_day, line_stopper: !!ls })}${daysTo(ro.run_out_day) != null ? ` <span class="muted">${daysTo(ro.run_out_day)} d</span>` : ""}` : "–")
+        + fact("Stock", num(ro.stock)) + fact("Daily use", num(ro.daily_use))
+        + fact("Next arrival", ro.next_arrival_date ? `${fmtDate(ro.next_arrival_date)}${ro.next_arrival_qty != null ? ` <span class="muted">${num(ro.next_arrival_qty)}</span>` : ""}` : esc(ro.next_arrival || "none"))}
+    </div>${ro.note ? `<div class="note">${esc(ro.note)}</div>` : ""}` : empty("No Run-out Day for this Part yet."), ro ? `<span class="muted">Shortage Radar</span>` : "")}
+
+    ${shipments.length || confirmations.length ? section("Shipments and confirmations", shipments.length + confirmations.length, `<table class="ev"><tbody>
+      ${shipments.map((x) => `<tr><td class="k">Shipment</td><td class="v">${esc(x.reference)} <span class="muted">${esc(label(x.status))}</span></td>
+        <td>ETA ${fmtDate(x.eta)}${x.eta_prev && x.eta_prev !== x.eta ? ` <span class="muted">was ${fmtDate(x.eta_prev)}</span>` : ""}</td><td class="s">${srcLink(x.src)}</td></tr>`).join("")}
+      ${confirmations.map((x) => `<tr><td class="k">Confirmation</td><td class="v">${fmtDate(x.confirmed_date)} · ${num(x.confirmed_qty)}</td>
+        <td>${x.confirmed_price != null ? `${num(x.confirmed_price)} ${esc(x.currency || "")}` : ""}</td><td class="s">${srcLink(x.src)}</td></tr>`).join("")}
+    </tbody></table>`) : ""}
+
+    ${section("Supplier", null, s ? `<div class="facts">${fact("Email", s.email ? `<span class="ell" title="${esc(s.email)}">${esc(s.email)}</span>` : `<span class="risk-high">none: cannot be chased</span>`)
+      + fact("Language", lang(s.language) || "–") + fact("Country", esc(s.country || "–"))}</div>`
+      : empty("This Supplier is not in the Claims."), srcLink(s?.src))}
+
+    ${candidates.length ? section("Other Suppliers", candidates.length, `<table class="ev"><tbody>${candidates.map((x) => `<tr>
+      <td class="k">${esc(x.supplier_id)}</td><td class="v">${esc(label(x.status))}</td><td>${x.offer ? esc(JSON.stringify(x.offer)) : ""}</td></tr>`).join("")}</tbody></table>`) : ""}
+
+    ${section("Thread", messages.filter((m) => m.status !== "draft").length, messages.some((m) => m.status !== "draft") ? `<div class="thread">${messages.filter((m) => m.status !== "draft").map((m) => `
       <article class="msg ${esc(m.direction)} ${ui.justSent && m.message_id === newestOut ? "sent-in" : ""}" id="msg-${esc(m.message_id)}">
         <div class="mhead"><span class="dir ${esc(m.direction)}">${m.direction === "out" ? "Sent" : "Reply"}</span>
-          <span class="subj">${esc(m.subject)}</span>${lang(m.language)}<span class="muted">${fmtTime(m.sent_at)}</span>
-          <span class="addr">${esc(m.direction === "out" ? `to ${m.to}` : `from ${m.sender || ""}`)}</span></div>
-        ${bodyHtml(m.body, m.language)}
-        ${m.parsed && Object.values(m.parsed).some((v) => v != null) ? `<div class="read"><span class="tag">Agent read</span>${Object.entries(m.parsed)
-          .filter(([, v]) => v != null).map(([k, v]) => `<span>${esc(k)} <b>${esc(k === "date" ? fmtDate(v) : v)}</b></span>`).join("")}</div>` : ""}
-      </article>`).join("")}</div>` : empty(closed ? "No emails on this case." : "No emails yet. Run the agent to write the first chase.")) }
+          <span class="subj">${esc(m.subject)}</span><span class="muted">${fmtTime(m.at)}</span>
+          <span class="addr">${esc(m.direction === "out" ? `to ${s?.email || m.supplier_id}${m.approved_by ? ` · approved by ${m.approved_by}` : ""}` : `from ${s?.name || m.supplier_id}`)}</span></div>
+        ${bodyHtml(m.body_text)}
+        ${m.classification ? `<div class="read"><span class="tag">Agent read</span><span>${esc(label(m.classification.category))}</span>${Object.entries(m.classification.extracted || {})
+          .filter(([, v]) => v != null && v !== false && typeof v !== "object").map(([k, v]) => `<span>${esc(label(k))} <b>${esc(v === true ? "yes" : v)}</b></span>`).join("")}</div>` : ""}
+      </article>`).join("")}</div>` : empty(closed ? "No emails on this case." : "No emails yet. Run the agent to write the first chase."))}
 
-
-    ${section("Evidence", c.evidence.length, c.evidence.length ? `<table class="ev"><tbody>${c.evidence.map((e) => `<tr>
-        <td class="k">${esc(label(e.field))}</td><td class="v">${esc(e.value)}</td><td class="s">${docLinks(e.source_doc)}</td><td class="t">${fmtTime(e.observed_at)}</td></tr>`).join("")}</tbody></table>`
-      : empty("No evidence recorded."))}
-
-    ${section("Agent trace", events.length, events.length ? `<ol class="trace">${events.map((e) => `
-      <li class="ev-${esc(e.kind)}"><span class="t">${fmtTime(e.ts)}</span><span class="k">${esc(sentence(e.kind))}</span><span class="d">${eventLine(e)}</span></li>`).join("")}</ol>`
-      : empty("The agent has not worked on this case yet."))}
+    ${section("Agent trace", trace.length, trace.length ? `<ol class="trace">${trace.map((e) => {
+      const t = traceLine(e);
+      return `<li class="tr-${esc(e.kind)} ${e.actor?.startsWith("human") ? "tr-human" : ""} ${e.error ? "tr-err" : ""}"><span class="t">${fmtTime(e.ts)}</span><span class="k">${esc(t.k)}</span><span class="d">${t.d}</span></li>`;
+    }).join("")}</ol>` : empty("The agent has not worked on this case yet."))}
   </div>`;
   ui.justSent = false;
 }
 
+$("#detail").addEventListener("submit", async (e) => {
+  const f = e.target.closest("form.question");
+  if (!f) return;
+  e.preventDefault();
+  const answer = f.answer.value.trim();
+  if (!answer) return f.answer.focus();
+  const ok = await busy(f.querySelector("button"), () => api(`/api/cases/${encodeURIComponent(ui.selected)}/questions/${encodeURIComponent(f.dataset.qid)}`,
+    { method: "POST", body: JSON.stringify({ answer }) }));
+  if (ok) { toast("Answer saved. Run the agent to act on it."); await refresh(); openCase(ui.selected); }
+});
+
 $("#detail").addEventListener("click", async (e) => {
   if (e.target.closest("[data-reopen]")) return openCase(ui.selected);
-  const m = e.target.closest("[data-msg]");
-  if (m) {
-    e.preventDefault();
-    const el = document.getElementById("msg-" + m.dataset.msg);
-    el?.scrollIntoView({ behavior: "smooth", block: "center" });
-    el?.classList.add("flash"); setTimeout(() => el?.classList.remove("flash"), 1400);
-    return;
-  }
   const b = e.target.closest("[data-act]");
   if (!b) return;
   const act = b.dataset.act;
-  if (act === "start-edit" || act === "cancel-edit") { ui.editing = act === "start-edit"; return openCase(ui.selected); }
   if (act === "close" && !confirm("Close this case? The agent stops chasing it.")) return;
   const id = encodeURIComponent(ui.selected);
-  const body = act === "edit" ? JSON.stringify({ subject: $("#d-subj").value, body: $("#d-body").value }) : "{}";
   const ok = await busy(b, async () => {
-    const r = await api(`/api/cases/${id}/${act}`, { method: "POST", body });
-    if (act === "run") toast(r.action === "error" ? `Agent stopped: ${r.error}` : `Agent: ${label(r.action || "done")}`, r.action === "error");
-    else toast({ takeover: "You own this case now", close: "Case closed", edit: "Draft saved", approve: `Sent to ${r.to || "the supplier"}` }[act]);
+    const r = await api(`/api/cases/${id}/${act}`, { method: "POST", body: "{}" });
+    if (act === "run") toast(r.error ? `Agent stopped: ${r.error}` : `Agent: ${label(r.state || r.action || "done")}`, !!r.error);
+    else toast({ takeover: "You own this case now", close: "Case closed", approve: "Sent to the Supplier" }[act]);
   });
-  if (ok && act === "edit") ui.editing = false;
   if (ok && act === "approve") ui.justSent = true;
   await refresh();
   openCase(ui.selected);
@@ -327,54 +350,78 @@ $("#detail").addEventListener("click", async (e) => {
 async function busy(btn, fn) {
   btn.disabled = true;
   const t = btn.textContent;
-  if (btn.dataset.act === "run" || btn.id === "run" || btn.id === "sync") btn.textContent = btn.id === "sync" ? "Syncing…" : "Running…";
+  if (btn.dataset.act === "run" || btn.id === "run") btn.textContent = "Running…";
   if (btn.dataset.act === "approve") btn.textContent = "Sending…";
   try { await fn(); return true; } catch (e) { toast(e.message, true); return false; } finally { btn.disabled = false; btn.textContent = t; }
+}
+
+// ---- data view: the Customer's data health check --------------------------
+async function loadData() {
+  const box = $("#data");
+  box.innerHTML = detailSkeleton();
+  let d;
+  try { d = await api("/api/data"); } catch (e) {
+    box.innerHTML = `<div class="state-msg"><b>Could not load the data check</b><span>${esc(e.message)}</span></div>`; return;
+  }
+  const tables = Object.entries(d.tables);
+  const claimCell = (x) => x.file ? srcLink(x, `${x.value} · ${x.file} row ${x.row}`) : `<span>${esc(x.value)}</span>`;
+  box.innerHTML = `<div class="detail">
+    <header class="d-head"><div class="crumbs">Data Sources</div><h1>Data health check</h1>
+      <div class="meta muted">What we read from the Customer's Source Files, where sources disagree, and what waits for a person.</div></header>
+    ${d.hint ? `<div class="alert soft">${hintHtml(d.hint)}</div>` : ""}
+    ${tables.length ? section("Claims", null, `<div class="facts">${tables.map(([k, v]) => fact(sentence(k), num(v), v ? "" : "bad")).join("")}</div>`) : ""}
+    ${section("Conflicts", d.conflicts.length, d.conflicts.length ? `<table class="ev"><tbody>${d.conflicts.map((c) => `<tr>
+      <td class="k">${esc(c.fact)}</td><td class="v">${esc(c.used)} <span class="muted">used</span></td><td class="s">${c.claims.map(claimCell).join("")}</td></tr>`).join("")}</tbody></table>`
+      : empty(tables.length ? "No Conflicts: every source agrees." : "Nothing read yet."), `<span class="muted">The newest Claim is used</span>`)}
+    ${section("Needs-a-Look List", d.needs_a_look.length, d.needs_a_look.length ? `<table class="ev"><tbody>${d.needs_a_look.map((r) => `<tr>
+      <td class="k">${r.src_row == null ? `<span class="pill high">whole file</span>` : `row ${esc(r.src_row)}`}</td>
+      <td class="v">${esc(r.reason)}${r.object ? ` <span class="muted">${esc(label(r.object))}</span>` : ""}</td><td class="s">${srcLink(r.src, r.src.file)}</td></tr>`).join("")}</tbody></table>`
+      : empty(tables.length ? "Nothing waiting: every row was read." : "Nothing read yet."), `<span class="muted">Not used until a person decides</span>`)}
+  </div>`;
 }
 
 // ---- top bar -------------------------------------------------------------
 async function loadEvents() {
   const ev = await api("/api/events?limit=12");
   const e = ev[0];
-  $("#ticker").innerHTML = e ? `<i class="pulse"></i><span class="k">${esc(sentence(e.kind))}</span>
-    ${e.case_id ? `<span>${esc(e.case_id)}</span>` : e.cases != null ? `<span>${esc(e.cases)} cases</span>` : ""}<span class="muted">${ago(e.ts)}</span>`
+  $("#ticker").innerHTML = e ? `<i class="pulse"></i><span class="k">${esc(sentence(e.tool || e.decision))}</span>
+    ${e.case_id ? `<span>${esc(e.case_id)}</span>` : ""}<span class="muted">${esc(String(e.actor).split(":")[0])} · ${ago(e.ts)}</span>`
     : `<span class="muted">No agent activity yet</span>`;
-  $("#ticker").title = ev.map((x) => `${fmtTime(x.ts)}  ${label(x.kind)} ${x.case_id || ""}`).join("\n");
+  $("#ticker").title = ev.map((x) => `${fmtTime(x.ts)}  ${label(x.tool)} ${x.case_id || ""} (${x.actor})`).join("\n");
 }
 
-$("#sync").addEventListener("click", (e) => busy(e.target, async () => {
-  const r = await api("/api/sync", { method: "POST" });
-  toast(`Synced ${Object.values(r.loaded || {}).reduce((a, b) => a + b, 0)} records · ${r.cases ?? 0} cases`);
-  await refresh();
-}));
 $("#run").addEventListener("click", (e) => busy(e.target, async () => {
   const r = await api("/api/run", { method: "POST" });
-  const counts = Object.entries(r.counts || {}).map(([k, v]) => `${label(k)} ${v}`).join(" · ");
-  toast(`Cycle done${counts ? ` · ${counts}` : " · nothing was due"}`);
+  const counts = Object.entries(r.counts || r).filter(([, v]) => typeof v === "number").map(([k, v]) => `${label(k)} ${v}`).join(" · ");
+  toast(`Cycle done${counts ? ` · ${counts}` : ""}`);
   await refresh();
 }));
 
 // ---- views ---------------------------------------------------------------
 function showTab(name) {
+  ui.tab = name;
   document.querySelectorAll(".view").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
-  $("#detail").hidden = name !== "detail";
-  $("#plant").hidden = name !== "plant";
+  for (const p of ["detail", "plant", "data"]) $("#" + p).hidden = name !== p;
   document.querySelector("main").classList.toggle("plant-mode", name === "plant");
   if (name === "plant") import("./plant.js").then((m) => m.show()).then(() => (ui.plantLoaded = true))
     .catch((e) => toast(`Plant view: ${e.message}`, true));
+  if (name === "data") loadData();
 }
 document.querySelectorAll(".view").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
 async function refresh() {
-  await Promise.all([loadCases(), loadEvents().catch(() => {}),
-    ui.today ? null : api("/api/plant").then((p) => (ui.today = p.today)).catch(() => {})]);
-  if (ui.plantLoaded && !$("#plant").hidden) import("./plant.js").then((m) => m.show());
+  await Promise.all([loadCases(), loadEvents().catch(() => {})]);
+  if (ui.plantLoaded && ui.tab === "plant") import("./plant.js").then((m) => m.show());
 }
 
 $("#detail").innerHTML = detailSkeleton();
-refresh().then(() => {
+api("/api/meta").then((m) => {
+  ui.meta = m;
+  if (m.customer) { $("#customer").textContent = sentence(m.customer); $("#customer").hidden = false; }
+}).catch(() => {}).then(refresh).then(() => {
   const first = visibleRows()[0];
   if (first && !ui.selected) openCase(first.case_id);
-  else if (!first) $("#detail").innerHTML = ui.error ? "" : `<div class="state-msg"><b>No case selected</b><span>Cases appear here once data is synced.</span></div>`;
+  else if (!first) $("#detail").innerHTML = ui.error ? "" : `<div class="state-msg"><b>No case selected</b>${ui.meta.hints.length
+    ? ui.meta.hints.map((h) => `<span>${hintHtml(h)}</span>`).join("") : "<span>Cases appear here once the Supplier Chaser has run.</span>"}</div>`;
 });
 setInterval(() => loadEvents().catch(() => {}), 8000);

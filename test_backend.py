@@ -42,11 +42,11 @@ def demo():
         out = backend.DATA = Path(tmp)
         con = sqlite3.connect(out / "claims.sqlite")
         for o, fs in pipeline.OBJECTS.items():
-            con.execute(f"create table {o} ({', '.join([*fs, 'src_file', 'src_row', 'src_time'])})")
+            con.execute(f"create table claim_{o} ({', '.join([*fs, 'src_file', 'src_row', 'src_time'])})")
         con.execute("create table needs_a_look (src_file, src_row, object, reason)")
         for o, c, f, t in ROWS:
             cols = list(pipeline.OBJECTS[o])
-            con.execute(f"insert into {o} values ({','.join('?' * (len(cols) + 3))})", [c.get(k) for k in cols] + [f, 2, t])
+            con.execute(f"insert into claim_{o} values ({','.join('?' * (len(cols) + 3))})", [c.get(k) for k in cols] + [f, 2, t])
         con.commit()
         con.close()
         (out / "recipes").mkdir()

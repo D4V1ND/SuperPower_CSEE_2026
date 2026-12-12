@@ -4,7 +4,9 @@
 
 Plain code, the same for every Customer. When sources disagree the newest Claim wins, on a tie the most cautious
 (ADR 0002). A Part in the Bill of Materials that is never ordered or received is checked as a possible Built-in Part:
-accepted when the evidence proves it, otherwise a person decides (ADR 0003). Results go to the run_out table.
+accepted when the evidence proves it, otherwise a person decides (ADR 0003). Results go to the run_out table, next to
+the resolved tables the Supplier Chaser's tools read (docs/toolkit/01-state-tools.md section 1): one row per fact,
+Cancellation Lines netted out, every Conflict in the conflicts table.
 """
 import json
 import sqlite3
@@ -40,14 +42,18 @@ def when(c):
     would make every undated file look newest."""
     src = datetime.fromisoformat(c["src_time"])
     src = src if src.tzinfo else src.astimezone()
-    own = c.get("updated_at") or c.get("as_of")
+    own = c.get("updated_at") or c.get("as_of") or c.get("received_at")
     if not own:
         return src, False, src
     t = datetime.fromisoformat(own)
     return src, True, t if t.tzinfo else t.replace(tzinfo=src.tzinfo)  # ponytail: no zone written = our sync clock's
 
 
-def pick(claims, key, field, cautious, conflicts):
+def keystr(k):
+    return "|".join(map(str, k)) if isinstance(k, tuple) else str(k)
+
+
+def pick(claims, key, field, cautious, conflicts, obj=None):
     """One value per fact: the newest Claim wins, on a tie the most cautious one."""
     facts = {}
     for c in claims:
@@ -58,9 +64,58 @@ def pick(claims, key, field, cautious, conflicts):
         top = max(map(when, cs))
         out[k] = cautious([c[field] for c in cs if when(c) == top])
         if len({c[field] for c in cs}) > 1:
-            conflicts.append({"fact": f"{field} of {k}", "used": out[k],
+            conflicts.append({"fact": f"{field} of {k}", "used": out[k], "object": obj, "key": keystr(k), "field": field,
                               "claims": sorted({f"{c[field]} ({c['src_file']} row {c['src_row']})" for c in cs})})
     return out
+
+
+def newest(claims, key):
+    """The newest Claim per key: the evidence a resolved row cites."""
+    out = {}
+    for c in claims:
+        if key(c) not in out or when(c) > when(out[key(c)]):
+            out[key(c)] = c
+    return out
+
+
+def resolve(claims, key, obj, cautious, conflicts):
+    """One row per key: each field from its newest Claim that states it, the evidence from the newest Claim."""
+    fields = [f for f in (claims[0] if claims else {}) if not f.startswith("src_")]
+    picked = {f: pick(claims, key, f, cautious, conflicts, obj) for f in fields}
+    return {k: {**c, **{f: picked[f].get(k) for f in fields}} for k, c in newest(claims, key).items()}
+
+
+def receipts(claims):
+    """Goods Receipts without repeats: the same receipt in two exports is one receipt; inside one file each row counts."""
+    files = {}
+    for c in claims:
+        same = (c["order_number"], c["part_id"], c["quantity"], c["receipt_date"], c["delivery_note"])
+        files.setdefault(same, {}).setdefault(c["src_file"], []).append(c)
+    return [c for fs in files.values() for c in max(fs.values(), key=lambda cs: (len(cs), max(map(when, cs))))]
+
+
+def confirmations(claims, lines, parts):
+    """Order Confirmation Claims with the Part each one is for, matched only by proof: the Customer's number written on
+    it, a Supplier Part Number that is exactly one of the Customer's part numbers, or the order line it names. The
+    rest keep part_id null with their Supplier Part Number."""
+    norm = lambda n: str(n).lstrip("0") or "0"
+    by_line, by_order = {}, {}
+    for c in lines:
+        by_order.setdefault(c["order_number"], set()).add(c["part_id"])
+        if c["line_number"]:
+            by_line.setdefault((c["order_number"], norm(c["line_number"])), set()).add(c["part_id"])
+    for c in claims:
+        if c["part_id"] is None:
+            hit = ({c["supplier_part_number"]} & parts or by_line.get((c["order_number"], norm(c["line_number"] or ""))) or
+                   (by_order.get(c["order_number"]) if not c["line_number"] else None) or set())
+            c["part_id"] = next(iter(hit)) if len(hit) == 1 else None
+    return claims
+
+
+def write(con, table, cols, rows):
+    con.execute(f"drop table if exists {table}")
+    con.execute(f"create table {table} ({', '.join(cols)})")
+    con.executemany(f"insert into {table} values ({', '.join('?' * len(cols))})", [[r.get(c) for c in cols] for r in rows])
 
 
 def workdays(start):
@@ -76,7 +131,7 @@ def built_in_parts(con, out, candidates, parts, bom, gaps):
     is left out (gaps), "never ordered" is not a fact: earlier decisions stand, nothing new is judged."""
     path = out / "decisions.json"
     decisions = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    receipts = con.execute("select min(receipt_date), max(receipt_date), count(distinct part_id) from goods_receipt").fetchone()
+    receipts = con.execute("select min(receipt_date), max(receipt_date), count(distinct part_id) from claim_goods_receipt").fetchone()
     for p in candidates:
         key = f"built_in:{p}"
         if gaps and decisions.get(key, {}).get("answer") is None:
@@ -85,7 +140,7 @@ def built_in_parts(con, out, candidates, parts, bom, gaps):
             mentions = []
             for o in pipeline.OBJECTS:  # the facts only: no file names reach the AI
                 mentions += [{"object": o, **{k: v for k, v in c.items() if v is not None and not k.startswith("src_")}}
-                             for c in load(con, o) if c.get("part_id") == p or p in json.loads(c.get("part_ids") or "[]")]
+                             for c in load(con, f"claim_{o}") if c.get("part_id") == p or p in json.loads(c.get("part_ids") or "[]")]
             facts = (f"Part {p} is in the Bill of Materials of products the Production Plan makes, but there are no "
                      f"order lines and no goods receipts for it. Goods receipts from {receipts[0]} to {receipts[1]} "
                      f"cover {receipts[2]} other parts. Other parts: {sorted(set(parts) - {p})}.\n"
@@ -118,30 +173,33 @@ def built_in_parts(con, out, candidates, parts, bom, gaps):
 def radar(out=pipeline.DATA):
     con = sqlite3.connect(out / "claims.sqlite")
     conflicts = []
-    names = pick(load(con, "part"), lambda c: c["part_id"], "name", lambda v: v[0], [])
+    part_now = resolve(load(con, "claim_part"), lambda c: c["part_id"], "part", min, conflicts)
+    names = {p: r["name"] for p, r in part_now.items()}
     missing = [m for m in load(con, "needs_a_look") if m["src_row"] is None]  # whole files the pipeline left out
     for m in missing:
         print(f"WARNING left out, so not in these Run-out Days: {m['src_file']} ({m['object'] or 'all'}: {m['reason']})")
 
     # Stock: total per part per Source File first (one file lists batches, another a total), then the newest file.
     per_file = {}
-    for c in load(con, "stock"):
+    for c in load(con, "claim_stock"):
         t = per_file.setdefault((c["part_id"], c["src_file"]), {**c, "quantity": 0})
         t["quantity"] += c["quantity"]
     stock_rows = list(per_file.values())
-    stock = pick(stock_rows, lambda c: c["part_id"], "quantity", min, conflicts)
+    stock = pick(stock_rows, lambda c: c["part_id"], "quantity", min, conflicts, "stock")
+    stock_now = {p: {**c, "quantity": stock[p]} for p, c in newest(stock_rows, lambda c: c["part_id"]).items()}
     as_of = max((date.fromisoformat(c["as_of"]) for c in stock_rows if c.get("as_of")), default=date.today())
     start = next(workdays(as_of + timedelta(days=1)))
     days = list(islice(workdays(start), HORIZON))
 
     # Use per production day = units per day x quantity per product, from the Bill of Materials lines valid that day.
-    plan = load(con, "production_plan")
+    plan = load(con, "claim_production_plan")
     for c in plan:
         if c["units_per_day"] is None and c["units_per_week"] is not None:
             c["units_per_day"] = c["units_per_week"] / WORKDAYS
-    per_day = pick(plan, lambda c: c["product_id"], "units_per_day", max, conflicts)
+    plan_now = resolve(plan, lambda c: c["product_id"], "production_plan", max, conflicts)
+    per_day = {p: r["units_per_day"] for p, r in plan_now.items() if r["units_per_day"] is not None}
     groups = {}
-    for c in load(con, "bom"):
+    for c in load(con, "claim_bom"):
         groups.setdefault((c["product_id"], c["part_id"]), {}).setdefault(c["src_file"], []).append(c)
     bom, ranked = [], {}  # per (product, part): its files newest first, on a tie the larger quantity first
     for (product, part), files in groups.items():
@@ -151,6 +209,7 @@ def radar(out=pipeline.DATA):
         stated = {(c["qty_per"], c["valid_from"], c["valid_to"]) for cs in files.values() for c in cs}
         if len(files) > 1 and len(stated) > 1:
             conflicts.append({"fact": f"qty_per of {(product, part)}", "used": [c["qty_per"] for c in win],
+                              "object": "bom", "key": keystr((product, part)), "field": "qty_per",
                               "claims": sorted(f"{c['qty_per']} {c['valid_from']}..{c['valid_to']} ({c['src_file']} row {c['src_row']})"
                                                for cs in files.values() for c in cs)})
     uses = []
@@ -164,30 +223,49 @@ def radar(out=pipeline.DATA):
     used = {p for u in uses for p, v in u.items() if v > 0}
 
     # Incoming. A receipt after the stock date is not in the stock yet: it arrives on its receipt date.
-    lines = load(con, "order_line")
+    lines = load(con, "claim_order_line")
     pair = lambda c: (c["order_number"], c["part_id"])
     received, incoming, notes = {}, {}, {}
-    for c in load(con, "goods_receipt"):
+    receipt_rows = receipts(load(con, "claim_goods_receipt"))
+    for c in receipt_rows:
         received[pair(c)] = received.get(pair(c), 0) + c["quantity"]
         if c["receipt_date"] and date.fromisoformat(c["receipt_date"]) > as_of:
             incoming.setdefault(c["part_id"], []).append((max(date.fromisoformat(c["receipt_date"]), start), c["quantity"],
-                                                          f"order {c['order_number']} (received {c['receipt_date']})"))
+                                                          f"order {c['order_number']} (received {c['receipt_date']})", "receipt"))
     merged = {}
-    for c in load(con, "shipment"):  # one shipment over several rows of one file (a row per part) is one Claim
-        t = merged.setdefault((c["reference"], c["src_file"]), {**c, "carries": set()})
+    for c in load(con, "claim_shipment"):  # one shipment over several rows of one file (a row per part) is one Claim
+        t = merged.setdefault((c["reference"], c["src_file"]), {**c, "carries": set(), "quantity": None})
         orders, parts = json.loads(c["order_numbers"] or "[]"), json.loads(c["part_ids"] or "[]") or ["*"]
         t["carries"] |= {(o, pt) for o in orders for pt in parts}  # a row pairs its orders with its parts ("*" = any)
         for f in ("eta", "updated_at"):
             t[f] = max(filter(None, [t[f], c[f]]), default=None)
+        if c["quantity"] is not None:
+            t["quantity"] = (t["quantity"] or 0) + c["quantity"]
     ships = [{**t, "carries": json.dumps(sorted(t["carries"])) if t["carries"] else None,
               "orders": json.dumps(sorted({o for o, _ in t["carries"]})) if t["carries"] else None} for t in merged.values()]
-    ship = {f: pick(ships, lambda c: c["reference"], f, max if f == "eta" else (lambda v: v[0]), [] if f == "carries" else conflicts)
-            for f in ("eta", "carries", "status", "orders")}  # a file that names no parts does not disagree about them
+    ship = {f: pick(ships, lambda c: c["reference"], f, max if f == "eta" else (lambda v: v[0]),
+                    [] if f in ("carries", "shipment_id") else conflicts, "shipment")
+            for f in ("eta", "carries", "status", "orders", "quantity", "shipment_id")}  # a file that names no parts does not disagree about them
     for ref, picked in ship["carries"].items():  # an order "*" (parts not named) takes the exact pairs another file names
         exact = {pr for t in merged.values() if t["reference"] == ref for pr in t["carries"] if pr[1] != "*"}
         pairs = {tuple(pr) for pr in json.loads(picked)}
         ship["carries"][ref] = json.dumps(sorted({pr for pr in pairs if pr[1] != "*"} | {pr for pr in exact if (pr[0], "*") in pairs}
                                                  | {pr for pr in pairs if pr[1] == "*" and not any(e[0] == pr[0] for e in exact)}))
+    on_board = {ref: {o for o, _ in json.loads(cs)} for ref, cs in ship["carries"].items()}
+    shipment_rows = []
+    for ref, c in newest(ships, lambda c: c["reference"]).items():
+        eta = ship["eta"].get(ref)
+        older = sorted((t for t in ships if t["reference"] == ref and t["eta"] and t["eta"] != eta), key=when, reverse=True)
+        shipment_rows.append({**c, "eta": eta, "eta_prev": older[0]["eta"] if older else None,
+                              **{f: ship[f].get(ref) for f in ("status", "quantity", "shipment_id", "carries")},
+                              "updated_at": max(filter(None, (t["updated_at"] for t in ships if t["reference"] == ref)), default=None),
+                              "split_unknown": int(any(on_board.get(ref, set()) & os for r, os in on_board.items() if r != ref))})
+
+    # Order Confirmations: the newest one per (order, part) is the supplier's promise the Radar counts.
+    known_parts = {c["part_id"] for o in ("order_line", "part", "stock", "bom") for c in load(con, f"claim_{o}")}
+    conf_rows = confirmations(load(con, "claim_order_confirmation"), lines, known_parts)
+    confirmed = {f: pick([c for c in conf_rows if c["part_id"]], pair, f, cautious, conflicts, "order_confirmation")
+                 for f, cautious in (("confirmed_date", max), ("confirmed_qty", min), ("confirmed_price", max))}
 
     # Ordered quantity per (order, part): net of its lines per Source File (a Cancellation Line repeats a line with a
     # negative quantity; a cancelled line with a positive quantity counts 0), then the newest file wins.
@@ -195,9 +273,11 @@ def radar(out=pipeline.DATA):
     for c in lines:
         t = totals.setdefault((*pair(c), c["src_file"]), {**c, "quantity": 0})
         t["quantity"] += 0 if c["status"] == "cancelled" and c["quantity"] > 0 else c["quantity"]
-    ordered = pick(totals.values(), pair, "quantity", min, conflicts)
+    ordered = pick(totals.values(), pair, "quantity", min, conflicts, "order_line")
     # State per (order, part), from the newest file that states one: open while any of its lines there is open.
     state = pick(lines, pair, "status", lambda v: "open" if "open" in v else sorted(v)[0], [])
+    stated = {f: pick(lines, pair, f, min, conflicts, "order_line") for f in ("supplier_id", "unit_price", "currency", "order_date")}
+    order_rows = []
     open_lines = []  # what the Supplier Chaser works from; arrives null + expected set = overdue with no new date
     for (order, part), total in ordered.items():
         same = [c for c in lines if pair(c) == (order, part)]
@@ -208,6 +288,27 @@ def radar(out=pipeline.DATA):
                 live.remove(hit)
         s = state.get((order, part)) or ("open" if not any(c["delivered_date"] for c in same) else "delivered")
         qty = total - received.get((order, part), 0)
+        last = max((c for c in live if c["promised_date"] or c["requested_date"]),  # each line: its promise, else request
+                   key=lambda c: c["promised_date"] or c["requested_date"], default=None)
+        conf = confirmed["confirmed_date"].get((order, part))
+        due = conf or (last and (last["promised_date"] or last["requested_date"]))
+        basis = "confirmed" if conf else "none" if not last else "promised" if last["promised_date"] else "requested"
+        if conf and last and last["promised_date"] and last["promised_date"] != conf:  # the order export was not updated
+            oc = next(c for c in conf_rows if pair(c) == (order, part) and c["confirmed_date"] == conf)
+            conflicts.append({"fact": f"promised_date of {(order, part)}", "used": conf, "object": "order_line",
+                              "key": keystr((order, part)), "field": "promised_date",
+                              "claims": [f"{last['promised_date']} ({last['src_file']} row {last['src_row']})", f"{conf} ({oc['src_file']} page {oc['src_row']})"]})
+        evidence = (live or [c for c in same if when(c) == top])[0]
+        order_rows.append({**{k: evidence[k] for k in ("src_file", "src_row", "src_time")}, "order_number": order, "part_id": part,
+                           **{f: v.get((order, part)) for f, v in stated.items()},
+                           "line_numbers": json.dumps(sorted({c["line_number"] for c in same if when(c) == top and c["line_number"]})),
+                           "ordered_qty": total, "received_qty": received.get((order, part), 0), "open_qty": max(qty, 0),
+                           "requested_date": max(filter(None, (c["requested_date"] for c in live)), default=None),
+                           "promised_date": max(filter(None, (c["promised_date"] for c in live)), default=None),
+                           "due_date": due, "due_basis": basis,
+                           "status": "cancelled" if total <= 0 else "delivered" if s == "open" and qty <= 0 else s,
+                           "confirmed_date": conf, "confirmed_qty": confirmed["confirmed_qty"].get((order, part)),
+                           "confirmed_price": confirmed["confirmed_price"].get((order, part))})
         if qty <= 0 or s in ("delivered", "cancelled"):
             continue
         if s != "open":
@@ -220,20 +321,20 @@ def radar(out=pipeline.DATA):
         arrive = None
         if on:  # on several shipments in unknown parts: all on the last one, the cautious reading
             expected = on[-1][0]
-            arrive, how = max(expected, start), f"shipment {on[-1][1]}"  # at the port or late: next production day
+            arrive, how, kind = max(expected, start), f"shipment {on[-1][1]}", "shipment"  # at the port or late: next production day
             if len(on) > 1:
                 notes.setdefault(part, []).append(f"order {order} also on {', '.join(f'{r} ({d})' for d, r in on[:-1])}: "
                                                   f"split unknown, all counted on {on[-1][1]}")
         else:
-            due = last and (last["promised_date"] or last["requested_date"])
-            expected = due and date.fromisoformat(due)
+            expected = date.fromisoformat(due) if due else None
             if not due or expected <= as_of:
                 notes.setdefault(part, []).append(f"order {order}: {qty:g} overdue with no new date, not counted")
             else:
-                arrive = max(expected, start)
-                how = "promised date" if last["promised_date"] else "requested date, not confirmed by the supplier"
+                arrive, kind = max(expected, start), basis
+                how = {"confirmed": "Order Confirmation", "promised": "promised date",
+                       "requested": "requested date, not confirmed by the supplier"}[basis]
         if arrive:
-            incoming.setdefault(part, []).append((arrive, qty, f"order {order} ({how})"))
+            incoming.setdefault(part, []).append((arrive, qty, f"order {order} ({how})", kind))
         line = last or next(iter(live), None)
         open_lines.append({"order_number": order, "part_id": part, "quantity": qty,
                            "supplier_id": next((c["supplier_id"] for c in live + same if c["supplier_id"]), None),
@@ -243,7 +344,7 @@ def radar(out=pipeline.DATA):
                            "evidence": json.dumps([f"{c['src_file']} row {c['src_row']}" for c in live])})
 
     # Built-in Parts: used, never ordered or received. Not judged while order or receipt data is missing.
-    bought = {c["part_id"] for c in lines} | {c["part_id"] for c in load(con, "goods_receipt")}
+    bought = {c["part_id"] for c in lines} | {c["part_id"] for c in receipt_rows}
     candidates = sorted(used - bought)
     gaps = sorted({m["src_file"] for m in missing if m["object"] in (None, "order_line", "goods_receipt")
                    and not m["reason"].startswith("empty")})
@@ -256,13 +357,15 @@ def radar(out=pipeline.DATA):
     for part in sorted(used | set(names) | set(stock)):
         need = [u.get(part, 0) for u in uses]
         row = {"part_id": part, "name": names.get(part), "stock": stock.get(part), "daily_use": next((n for n in need if n), 0),
-               "run_out_day": None, "next_arrival": None, "note": "; ".join(notes.get(part, []))}
+               "run_out_day": None, "next_arrival": None, "note": "; ".join(notes.get(part, [])), "built_in_into": None}
         arrivals = sorted(incoming.get(part, []))
         if arrivals:
             row["next_arrival"] = f"{arrivals[0][0]} {arrivals[0][1]:g} {arrivals[0][2]}"
+            row |= {"next_arrival_date": arrivals[0][0].isoformat(), "next_arrival_qty": arrivals[0][1], "next_arrival_basis": arrivals[0][3]}
         b = built_in.get(part)
         if b and b["answer"] and b["answer"] != "bought on its own":
             row["note"] = f"Built-in Part: arrives inside {b['answer']} ({b['by']}: {b['evidence']})"
+            row["built_in_into"] = b["answer"]
         elif not any(need):
             row["note"] = row["note"] or "not used by the Production Plan"
         else:
@@ -288,15 +391,40 @@ def radar(out=pipeline.DATA):
                 row["note"] = "; ".join(filter(None, [row["note"], f"order data incomplete: {', '.join(gaps[:3])} left out"]))
         results.append(row)
 
-    con.execute("drop table if exists run_out")
-    con.execute("create table run_out (part_id, name, stock, daily_use, run_out_day, next_arrival, note)")
-    con.executemany("insert into run_out values (:part_id, :name, :stock, :daily_use, :run_out_day, :next_arrival, :note)", results)
-    con.execute("drop table if exists conflicts")
-    con.execute("create table conflicts (fact, used, claims)")
-    con.executemany("insert into conflicts values (?,?,?)", [(c["fact"], str(c["used"]), json.dumps(c["claims"])) for c in conflicts])
-    con.execute("drop table if exists open_lines")
-    con.execute(f"create table open_lines ({', '.join(OPEN_LINE)})")
-    con.executemany(f"insert into open_lines values ({', '.join(':' + k for k in OPEN_LINE)})", open_lines)
+    # The resolved tables (docs/toolkit/01-state-tools.md section 1); claim_<object> stays the evidence behind them.
+    supplier_now = resolve(load(con, "claim_supplier"), lambda c: c["supplier_id"], "supplier", min, conflicts)
+    terms_key = lambda c: (c["part_id"], c["supplier_id"])
+    terms_now = resolve(load(con, "claim_agreed_terms"), terms_key, "agreed_terms", min, conflicts)
+    flagged = {(c["object"], c["key"]) for c in conflicts}
+    flag = lambda obj, rows, key: [{**r, "has_conflict": int((obj, keystr(key(r))) in flagged)} for r in rows]
+    src = ["src_file", "src_row", "src_time"]
+    write(con, "run_out", ["part_id", "name", "stock", "daily_use", "run_out_day", "next_arrival", "next_arrival_date",
+                           "next_arrival_qty", "next_arrival_basis", "note", "built_in_into"], results)
+    write(con, "conflicts", ["fact", "used", "claims", "object", "key", "field"],
+          [{**c, "used": str(c["used"]), "claims": json.dumps(c["claims"])} for c in conflicts])
+    write(con, "order_state", ["order_number", "part_id", "supplier_id", "line_numbers", "ordered_qty", "received_qty",
+                               "open_qty", "unit_price", "currency", "order_date", "requested_date", "promised_date",
+                               "due_date", "due_basis", "status", "has_conflict", "confirmed_date", "confirmed_qty",
+                               "confirmed_price", *src],
+          [{**r, "has_conflict": int(("order_line", keystr(pair(r))) in flagged or ("order_confirmation", keystr(pair(r))) in flagged)}
+           for r in order_rows])
+    write(con, "receipt_state", [*pipeline.OBJECTS["goods_receipt"], *src], receipt_rows)
+    write(con, "shipment_state", ["reference", "shipment_id", "eta", "eta_prev", "status", "updated_at", "carries", "quantity",
+                                  "split_unknown", "has_conflict", *src], flag("shipment", shipment_rows, lambda r: r["reference"]))
+    if conf_rows:  # no table without confirmations: the tools then know the signal is weak (degraded mode)
+        supplier_of = {pair(r): r["supplier_id"] for r in order_rows}
+        write(con, "order_confirmation", ["order_number", "line_number", "part_id", "supplier_id", "supplier_part_number",
+                                          "confirmed_date", "confirmed_qty", "confirmed_price", "currency", "drawing_rev",
+                                          "language", "received_at", "source_file", "source_row", "src_time"],
+              [{**c, "supplier_id": supplier_of.get(pair(c)), "source_file": c["src_file"], "source_row": c["src_row"]} for c in conf_rows])
+    write(con, "part", [*pipeline.OBJECTS["part"], *src], part_now.values())
+    write(con, "supplier", [*pipeline.OBJECTS["supplier"], *src], supplier_now.values())
+    write(con, "agreed_terms", [*pipeline.OBJECTS["agreed_terms"], "has_conflict", *src], flag("agreed_terms", terms_now.values(), terms_key))
+    write(con, "stock", [*pipeline.OBJECTS["stock"], "has_conflict", *src], flag("stock", stock_now.values(), lambda r: r["part_id"]))
+    write(con, "bom", [*pipeline.OBJECTS["bom"], *src], [c for files in ranked.values() for c in files[0]])
+    write(con, "production_plan", ["product_id", "units_per_day", "units_per_week", *src], plan_now.values())
+    write(con, "data_gaps", ["src_file", "object", "reason"], [m for m in missing if not m["reason"].startswith("empty")])
+    write(con, "open_lines", OPEN_LINE, open_lines)
     con.commit()
     con.close()
     return as_of, start, results, conflicts
