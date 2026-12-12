@@ -450,8 +450,10 @@ body.dashing .dash-main { opacity: 1; transform: none; transition: opacity 360ms
 .need footer { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; padding-top: 12px; border-top: 1px solid var(--line); }
 .need footer .btn { flex: 0 1 auto; }
 .need footer .btn.ghost { border: 1px solid var(--line-2); }
-.need .dnote { margin: 0; color: var(--dim); font-size: 14.5px; line-height: 1.55; }
+.need .dnote { white-space: pre-line; margin: 0; color: var(--dim); font-size: 14.5px; line-height: 1.55; }
 .need .opt { overflow-wrap: anywhere; }
+.need details.known summary { cursor: pointer; color: var(--accent); font-size: 14px; font-weight: 600; list-style-position: inside; }
+.need details.known[open] summary { margin-bottom: 8px; }
 .need form.own textarea { min-height: 64px; }
 .all-clear { display: grid; gap: 4px; max-width: 420px; padding: 28px 4px; } .all-clear b { color: var(--head); font: 700 18.5px var(--display); } .all-clear span { color: var(--dim); }
 
