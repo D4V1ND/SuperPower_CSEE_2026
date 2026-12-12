@@ -285,3 +285,13 @@ def test_escalations_are_emailed_to_the_right_colleague_and_their_reply_decides(
     assert cs.get_case(con, cid)["state"] == "closed"
     thread = c.get(f"/api/cases/{cid}").json()["messages"]
     assert [(x["direction"], x["contact"]["name"]) for x in thread if x["contact"]] == [("out", "Bo Buyer"), ("in", "Bo Buyer")]
+
+
+def test_sync_rebuilds_data_and_opens_cases_without_mail(env, monkeypatch):
+    c, _, m = env
+    from agent_factory import detect as d
+    calls = []
+    monkeypatch.setattr(m.backend, "refresh", lambda: calls.append("refresh"))
+    monkeypatch.setattr(d, "detect", lambda tm: calls.append("detect") or [{"case_id": "C-1"}])
+    assert c.post("/api/sync").json() == {"opened": 1, "cases": ["C-1"]}
+    assert calls == ["refresh", "detect"]

@@ -116,7 +116,7 @@ function renderBoard() {
     box.innerHTML = `<div class="state-msg">${ui.cases.length
       ? `<b>Nothing here</b><span>${ui.supplier ? `No ${esc(VIEWS[ui.view].title.toLowerCase())} for ${esc(ui.supplier.name)}.` : "No case matches this view."}</span>`
       : `<b>No cases yet</b>${ui.meta.hints.length ? ui.meta.hints.map((h) => `<span>${hintHtml(h)}</span>`).join("")
-        : `<span>Run a cycle: the Supplier Chaser opens a case for every Order Line that needs chasing.</span><button class="btn primary" data-run>Run cycle</button>`}`}</div>`;
+        : `<span>Sync: the Supplier Chaser reads the latest data and opens a case for every Order Line that needs chasing.</span><button class="btn primary" data-run>Sync</button>`}`}</div>`;
     return;
   }
   const rank = new Map(ui.cases.filter(open).map((c, i) => [c.case_id, i + 1]));
@@ -374,7 +374,8 @@ $("#detail").addEventListener("click", async (e) => {
 async function busy(btn, fn) {
   btn.disabled = true;
   const t = btn.textContent;
-  if (btn.dataset.act === "run" || btn.id === "run") btn.textContent = "Running…";
+  if (btn.id === "run") btn.textContent = "Syncing…";
+  else if (btn.dataset.act === "run") btn.textContent = "Running…";
   if (btn.dataset.act === "approve") btn.textContent = "Sending…";
   try { await fn(); return true; } catch (e) { toast(e.message, true); return false; } finally { btn.disabled = false; btn.textContent = t; }
 }
@@ -492,9 +493,8 @@ async function loadEvents() {
 }
 
 $("#run").addEventListener("click", (e) => busy(e.target, async () => {
-  const r = await api("/api/run", { method: "POST" });
-  const counts = Object.entries(r.counts || r).filter(([, v]) => typeof v === "number").map(([k, v]) => `${label(k)} ${v}`).join(" · ");
-  toast(`Cycle done${counts ? ` · ${counts}` : ""}`);
+  const r = await api("/api/sync", { method: "POST" });
+  toast(r.opened ? `Synced · ${r.opened} new case${r.opened === 1 ? "" : "s"}` : "Synced · data up to date");
   await refresh();
 }));
 

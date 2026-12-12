@@ -506,6 +506,21 @@ def run_one(case_id: str):  # sync def: FastAPI runs it in its threadpool
     return run_case(case_id)
 
 
+@app.post("/api/sync")
+def sync_data():
+    """Sync: pull the portal, rebuild Claims and Run-out Days, publish, then open cases for what needs chasing.
+    Sends no mail; chasing stays with Run agent and auto-run."""
+    from agent_factory.detect import detect
+    from agent_factory.runner import make_manager
+    backend.refresh()
+    tm = make_manager()
+    try:
+        opened = detect(tm)
+    finally:
+        tm.claims_db.close()
+    return {"opened": len(opened), "cases": [c.get("case_id") for c in opened]}
+
+
 @app.post("/api/run")
 def run_all(limit: Optional[int] = None):
     from agent_factory.runner import run_cycle
