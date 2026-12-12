@@ -5,8 +5,8 @@ import * as THREE from "three";
 import { routeGlobe, latLon } from "../globes/globes.js";
 import { api, filterSupplier, runOutRisk, daysTo } from "./app.js";
 
-const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e6dcee", none: "#6f6779" }; // same values as style.css
-const ACCENT = "#ffcda7";
+const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e9e4d8", none: "#8a857c" }; // same values as the .globe panel in style.css
+const ACCENT = "#88b6a3";
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const fmtDate = (iso) => iso ? new Date(iso + "T12:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "–";
 
