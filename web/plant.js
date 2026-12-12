@@ -101,8 +101,9 @@ const line = (pts, color, opacity, radius = 0.0024) => new THREE.Mesh(
 
 // ---- globe ----------------------------------------------------------------------------------
 function init() {
-  g = routeGlobe(el, { spin: 0.012, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [], palette: PALETTE }); // our own markers and lanes, not the demo ones
+  g = routeGlobe(el, { spin: 0.05, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [], palette: PALETTE }); // our own markers and lanes, not the demo ones
   g.zoomOnWheel = true;
+  g.keepSpinWhenZoomed = true;   // the globe keeps turning; only a focused location holds it still
   el.prepend(g.canvas);
   tip = document.createElement("div");
   tip.className = "tip"; tip.hidden = true; el.appendChild(tip);
@@ -172,7 +173,8 @@ function pick(e) {
 
 function setHover(p, mx = 0, my = 0) {
   hover = p;
-  g.hold = !!p || !!focusKey;
+  g.hold = !!focusKey;
+  g.pace = p ? 0.25 : 1;   // over a marker the globe slows down so its tooltip stays readable
   g.canvas.style.cursor = p ? "pointer" : "grab";
   tip.hidden = !p;
   if (hoverRing) hoverRing.visible = !!p && p.key !== focusKey;
