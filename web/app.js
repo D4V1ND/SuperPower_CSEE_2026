@@ -127,8 +127,19 @@ function announceNewCases(list) {   // a case that was not there on the last loo
   }
   seenCases = new Set(list.map((c) => c.case_id));
 }
+// Run agent only where the agent can work: not on a closed case, not while a person has to act, not while it is already running
+const runWhy = (c) => c.state === "closed" ? "This case is closed." : c.state === "awaiting_human" ? "Waiting for a person: decide or answer first." : c.running ? "The agent is running on this case." : "";
+function syncRunning(list) {   // Run agent is not pressable while the agent already works on the open case, whoever started it
+  const c = ui.selected && list.find((x) => x.case_id === ui.selected);
+  const b = document.querySelector('#detail [data-act="run"]');
+  if (!c || !b || b.dataset.busy) return;
+  const why = runWhy(c);
+  b.disabled = !!why;
+  if (why) b.parentElement.dataset.tip = why; else delete b.parentElement.dataset.tip;
+  b.textContent = c.running ? "Running…" : "Run agent";
+}
 async function loadCases() {
-  try { ui.cases = await api("/api/cases"); ui.error = null; announceNewCases(ui.cases); } catch (e) { ui.error = e.message; }
+  try { ui.cases = await api("/api/cases"); ui.error = null; announceNewCases(ui.cases); syncRunning(ui.cases); } catch (e) { ui.error = e.message; }
   renderAttention();
   renderBoard();
 }
@@ -310,7 +321,7 @@ function renderDetail(d) {
         ${c.next_check_at ? `<span class="muted">next check ${fmtTime(c.next_check_at)}</span>` : ""}
         ${c.need_date ? `<span class="muted">needed by ${fmtDate(c.need_date)}</span>` : ""}</div>
       <div class="controls">
-        <button class="btn primary" data-act="run" ${closed ? "disabled" : ""}>Run agent</button>
+        <span class="tipwrap" ${runWhy(c) ? `data-tip="${esc(runWhy(c))}"` : ""}><button class="btn primary" data-act="run" ${runWhy(c) ? "disabled" : ""}>${c.running ? "Running…" : "Run agent"}</button></span>
         <button class="btn" data-act="takeover" ${closed || c.state === "awaiting_human" ? "disabled" : ""}>Take over</button>
         <button class="btn ghost" data-act="close" ${closed ? "disabled" : ""}>Close case</button>
         <label class="auto" title="On: the agent runs this case by itself whenever it has something to do (new case or a Supplier reply). It still stops for your approval or decision.">
@@ -426,11 +437,11 @@ $("#detail").addEventListener("click", async (e) => {
 });
 
 async function busy(btn, fn) {
-  btn.disabled = true;
+  btn.disabled = true; btn.dataset.busy = "1";
   const t = btn.textContent;
   if (btn.dataset.act === "run" || btn.id === "run") btn.textContent = "Running…";
   if (btn.dataset.act === "approve") btn.textContent = "Sending…";
-  try { await fn(); return true; } catch (e) { toast(e.message, true); return false; } finally { btn.disabled = false; btn.textContent = t; }
+  try { await fn(); return true; } catch (e) { toast(e.message, true); return false; } finally { delete btn.dataset.busy; btn.disabled = false; btn.textContent = t; }
 }
 
 // ---- data view: the Customer's data health check --------------------------
@@ -674,6 +685,9 @@ function needCard(n) {
   } else {
     body = `${e?.brief ? `<p class="brief">${esc(clamp(e.brief, 520))}</p>` : ""}
       ${(e?.options || []).map((o) => `<button class="opt ${o.key === e.recommended ? "rec" : ""}" data-do="decide" data-opt="${esc(o.key)}"><b>${esc(o.label)}</b>${o.key === e.recommended ? `<span class="tagr">Agent recommends</span>` : ""}<span>${esc(o.consequence)}</span></button>`).join("")}
+      <form class="own" data-own><label for="own-${esc(n.case_id)}">Or tell the agent what to do instead</label>
+        <textarea id="own-${esc(n.case_id)}" name="answer" rows="3" placeholder="Write your own option" maxlength="1500"></textarea>
+        <button class="btn primary">Send</button></form>
       ${!n.asked && e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
   }
   if (kind !== "question" && (n.questions || []).length) body += n.questions.map(qForm).join("");   // everything open, on one card
@@ -687,16 +701,6 @@ function needCard(n) {
     <footer>${foot}<button class="btn ghost" data-do="open">Open case</button></footer></article>`;
 }
 
-function updateLine(u) {
-  const who = String(u.actor || "").startsWith("agent") ? "Agent" : String(u.actor || "").split(":")[0] === "system" ? "System" : "You";
-  const what = [u.supplier_name, u.part_name].filter(Boolean).join(" / ");
-  if (u.kind === "say") return `<li class="say" ${u.case_id ? `data-case="${esc(u.case_id)}"` : ""}><time>${ago(u.ts)}</time><div><b>Agent</b>${what ? `<small>${esc(what)}</small>` : ""}<p>${esc(clamp(u.text, 220))}</p></div></li>`;
-  const act = sentence(u.tool || u.decision || "update");
-  const to = u.state_after ? ` → ${esc(STATE[u.state_after] || label(u.state_after))}` : "";
-  return `<li class="act ${u.error ? "bad" : ""}" ${u.case_id ? `data-case="${esc(u.case_id)}"` : ""}><time>${ago(u.ts)}</time>
-    <div><b>${esc(act)}</b><small>${esc(who)}${what ? ` · ${esc(what)}` : u.case_id ? ` · ${esc(u.case_id)}` : ""}${to}</small>${u.error ? `<p class="err">${esc(u.error)}</p>` : ""}</div></li>`;
-}
-
 function renderInbox() {
   const n = inbox.needs.length;
   const typing = [...document.querySelectorAll("#needs input")].some((i) => i.value || i === document.activeElement);   // never wipe an answer being typed
@@ -708,9 +712,6 @@ function renderInbox() {
   const pill = $("#needs-pill");
   pill.hidden = !n;
   pill.textContent = `${n} need${n === 1 ? "s" : ""} you`;
-  $("#feed").innerHTML = inbox.updates.length ? inbox.updates.map(updateLine).join("")
-    : `<li class="empty-feed">No agent activity yet. Run a cycle to start.</li>`;
-  $("#agent-state").textContent = inbox.updates[0] ? `Last action ${ago(inbox.updates[0].ts)}` : "Idle";
 }
 
 $("#needs").addEventListener("click", async (e) => {
@@ -727,6 +728,16 @@ $("#needs").addEventListener("click", async (e) => {
   if (ok) await refresh();
 });
 $("#needs").addEventListener("submit", async (e) => {
+  const own = e.target.closest("form.own");
+  if (own) {
+    e.preventDefault();
+    const answer = own.answer.value.trim();
+    if (!answer) return own.answer.focus();
+    const id = own.closest(".need").dataset.case;
+    const done = await busy(own.querySelector("button"), () => api(`/api/cases/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ answer }) }));
+    if (done) { notify({ title: "Your instruction is saved", body: `${caseName(id)}: back to the agent. Run it to act on it.`, caseId: id }); await refresh(); }
+    return;
+  }
   const f = e.target.closest("form.question");
   if (!f) return;
   e.preventDefault();
@@ -737,7 +748,6 @@ $("#needs").addEventListener("submit", async (e) => {
     { method: "POST", body: JSON.stringify({ answer }) }));
   if (ok) { notify({ title: "Answer saved", body: `${caseName(id)}: run the agent to act on it.`, caseId: id }); await refresh(); }
 });
-$("#feed").addEventListener("click", (e) => { const li = e.target.closest("[data-case]"); if (li) openCase(li.dataset.case); });
 
 const plant = () => import("./plant.js");
 
@@ -750,4 +760,5 @@ api("/api/meta").then((m) => {
   ui.meta = m;
   if (m.customer) { $("#customer").textContent = sentence(m.customer); $("#customer").hidden = false; }
 }).catch(() => {}).then(refresh);
-setInterval(() => { loadEvents().catch(() => {}); loadInbox(); api("/api/cases").then(announceNewCases).catch(() => {}); }, 8000);
+setInterval(() => { loadEvents().catch(() => {}); loadInbox(); }, 8000);
+setInterval(() => { api("/api/cases").then((l) => { announceNewCases(l); ui.cases = l; syncRunning(l); }).catch(() => {}); }, 3000);
