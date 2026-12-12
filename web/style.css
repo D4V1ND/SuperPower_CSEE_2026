@@ -399,8 +399,9 @@ body.dashing .dash-main { opacity: 1; transform: none; transition: opacity 360ms
 .ov-needs { min-height: 0; overflow-y: auto; padding: 20px 32px 40px 36px; }
 
 /* needs you */
-.needs { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; align-items: start; }
-.need { display: flex; flex-direction: column; gap: 10px; padding: 18px 18px 14px; border: 1px solid var(--line); border-radius: 16px; background: var(--card); box-shadow: var(--shadow); }
+/* cards flow in columns so a short card sits under a short one and no gaps are left */
+.needs { columns: 320px; column-gap: 16px; }
+.need { display: flex; flex-direction: column; gap: 12px; min-width: 0; margin: 0 0 16px; break-inside: avoid; overflow-wrap: anywhere; padding: 18px 18px 16px; border: 1px solid var(--line); border-radius: 16px; background: var(--card); box-shadow: var(--shadow); }
 .need header { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
 .need .kind { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
 .need .kind::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
@@ -426,7 +427,12 @@ body.dashing .dash-main { opacity: 1; transform: none; transition: opacity 360ms
 .need .qrow { display: flex; gap: 8px; }
 .need .qrow input { flex: 1; min-width: 0; height: 32px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: 6px; background: #fff; color: var(--text); font: inherit; outline: none; transition: border-color 160ms; }
 .need .qrow input:focus { border-color: var(--brand); }
-.need footer { display: flex; gap: 8px; margin-top: 2px; }
+.need footer { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; padding-top: 12px; border-top: 1px solid var(--line); }
+.need footer .btn { flex: 0 1 auto; }
+.need footer .btn.ghost { border: 1px solid var(--line-2); }
+.need .dnote { margin: 0; color: var(--dim); font-size: 14.5px; line-height: 1.55; }
+.need .opt { overflow-wrap: anywhere; }
+.need form.own textarea { min-height: 64px; }
 .all-clear { display: grid; gap: 4px; max-width: 420px; padding: 28px 4px; } .all-clear b { color: var(--head); font: 700 18.5px var(--display); } .all-clear span { color: var(--dim); }
 
 .search { position: relative; display: block; margin: 4px 0 12px; }

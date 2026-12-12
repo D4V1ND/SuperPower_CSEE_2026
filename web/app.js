@@ -677,7 +677,8 @@ function needCard(n) {
       <div class="qrow"><input name="answer" placeholder="Your answer" autocomplete="off"><button class="btn primary">Send answer</button></div></form>`).join("")
       || `<p class="dnote">The agent is waiting on you. Open the case to see why.</p>`;
   } else if (!e) {
-    body = `<p class="dnote">${esc(n.note || "The agent is waiting on you. Open the case to see why.")}</p>`;
+    const why = String(n.note || "").replace(/^agent \S+ made no progress:\s*/i, "").trim();   // drop the raw agent name; keep what it found
+    body = `<p class="dnote">${why ? `The agent paused: ${esc(why)}` : "The agent is waiting on you. Open the case to see why."}</p>`;
   } else {
     body = `${e?.brief ? `<p class="brief">${esc(clamp(e.brief, 520))}</p>` : ""}
       ${(e?.options || []).map((o) => `<button class="opt ${o.key === e.recommended ? "rec" : ""}" data-do="decide" data-opt="${esc(o.key)}"><b>${esc(o.label)}</b>${o.key === e.recommended ? `<span class="tagr">Agent recommends</span>` : ""}<span>${esc(o.consequence)}</span></button>`).join("")}
