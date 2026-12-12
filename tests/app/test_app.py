@@ -237,6 +237,20 @@ def test_auto_run_is_switched_per_case(env):
     assert c.get(f"/api/cases/{cid}").json()["case"]["auto_run"] is False
 
 
+def test_a_person_can_answer_an_escalation_in_their_own_words(env):
+    c, b, _ = env
+    con, cid = cs.connect(os.environ["CASE_DB"]), b["other"]
+    con.execute("insert into escalation(escalation_id, case_id, reason, brief, options, recommended, created_at) "
+                "values ('E-9', ?, 'policy_block', 'Date moved.', ?, 'approve_close', '2026-03-02T00:00:00Z')",
+                (cid, json.dumps([{"key": "approve_close", "label": "Accept and close", "consequence": "Date accepted."}])))
+    cs.transition(con, cid, "awaiting_human", actor="agent:a1", human_reason="escalation", note="needs a person",
+                  pending_action={"escalation_id": "E-9"})
+    assert c.post(f"/api/cases/{cid}/decide", json={"answer": "   "}).status_code == 400   # blank is not an answer
+    r = c.post(f"/api/cases/{cid}/decide", json={"answer": "Call the plant manager first, then split the order."})
+    assert r.json()["state"] == "reply_received"          # back to the agent, not closed
+    assert cs.list_questions(con, cid)[-1]["answer"] == "The buyer's own instruction: Call the plant manager first, then split the order."
+
+
 def test_escalations_are_emailed_to_the_right_colleague_and_their_reply_decides(env):
     c, b, m = env
     from app import colleagues as col

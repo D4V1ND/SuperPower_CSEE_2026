@@ -670,6 +670,8 @@ function needCard(n) {
   } else {
     body = `${e?.brief ? `<p class="brief">${esc(clamp(e.brief, 520))}</p>` : ""}
       ${(e?.options || []).map((o) => `<button class="opt ${o.key === e.recommended ? "rec" : ""}" data-do="decide" data-opt="${esc(o.key)}"><b>${esc(o.label)}</b>${o.key === e.recommended ? `<span class="tagr">Agent recommends</span>` : ""}<span>${esc(o.consequence)}</span></button>`).join("")}
+      <form class="own" data-own><label for="own-${esc(n.case_id)}">Or tell the agent what to do instead</label>
+        <div class="qrow"><input id="own-${esc(n.case_id)}" name="answer" placeholder="Write your own option" autocomplete="off" maxlength="1500"><button class="btn primary">Send</button></div></form>
       ${!n.asked && e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
   }
   if (n.asked) body += `<div class="muted owner">Emailed to ${esc(n.asked)}: their reply acts on it, or act here</div>`;
@@ -720,6 +722,16 @@ $("#needs").addEventListener("click", async (e) => {
   if (ok) await refresh();
 });
 $("#needs").addEventListener("submit", async (e) => {
+  const own = e.target.closest("form.own");
+  if (own) {
+    e.preventDefault();
+    const answer = own.answer.value.trim();
+    if (!answer) return own.answer.focus();
+    const id = own.closest(".need").dataset.case;
+    const done = await busy(own.querySelector("button"), () => api(`/api/cases/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ answer }) }));
+    if (done) { notify({ title: "Your instruction is saved", body: `${caseName(id)}: back to the agent. Run it to act on it.`, caseId: id }); await refresh(); }
+    return;
+  }
   const f = e.target.closest("form.question");
   if (!f) return;
   e.preventDefault();

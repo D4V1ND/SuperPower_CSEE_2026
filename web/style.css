@@ -423,6 +423,8 @@ body.dashing .dash-main { opacity: 1; transform: none; transition: opacity 360ms
 .need .opt b { font-weight: 600; } .need .tagr { color: var(--accent); font-size: 12.5px; }
 .need .owner { font-size: 13px; }
 .need .question label { display: block; margin-bottom: 6px; font-size: 14.5px; line-height: 1.5; }
+.need form.own { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.need form.own label { display: block; margin-bottom: 6px; color: var(--dim); font-size: 13px; }
 .need .qrow { display: flex; gap: 8px; }
 .need .qrow input { flex: 1; min-width: 0; height: 32px; padding: 0 12px; border: 1px solid var(--line-2); border-radius: 6px; background: #fff; color: var(--text); font: inherit; outline: none; transition: border-color 160ms; }
 .need .qrow input:focus { border-color: var(--brand); }
