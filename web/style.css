@@ -166,6 +166,9 @@ kbd { display: inline-block; min-width: 18px; margin-right: 3px; padding: 0 5px;
 #detail, #data { border: 1px solid var(--line); border-radius: 16px; background: var(--card); box-shadow: var(--shadow); }
 .detail { padding: 28px 32px 64px; }
 .d-head { padding-bottom: 24px; border-bottom: 1px solid var(--line); }
+.back-link { display: inline-flex; align-items: center; gap: 4px; margin: 0 0 14px -4px; padding: 4px 10px 4px 4px; border: 0; border-radius: 999px;
+  background: none; color: var(--dim); font: 600 14px/1 var(--sans); cursor: pointer; transition: background 160ms, color 160ms; }
+.back-link:hover { background: rgba(31,42,36,.06); color: var(--text); }
 .crumbs { color: var(--faint); font: 500 12.5px/1.4 var(--mono); letter-spacing: .02em; }
 .d-head h2 { margin: 12px 0 16px; font-size: 30px; line-height: 1.12; font-weight: 700; letter-spacing: -.02em; text-wrap: balance; }
 .d-head h2 .sep { margin: 0 10px; color: var(--faint); font-weight: 400; }

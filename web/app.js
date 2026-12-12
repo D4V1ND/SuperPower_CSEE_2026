@@ -173,6 +173,7 @@ document.addEventListener("keydown", (e) => {
   else if (listing && e.key === "Enter" && ui.cursor && !e.target.closest("button, a")) { e.preventDefault(); openCase(ui.cursor); }
   else if (e.key === "Escape" && !e.defaultPrevented) {   // plant.js takes Esc first when a location is zoomed in
     if (ui.supplier && listing) { ui.supplier = null; renderBoard(); }
+    else if (dashOpen() && ui.tab === "detail") showTab("cases");   // out of a case first, then out of the dashboard
     else if (dashOpen()) setDash(false);
   }
 });
@@ -248,6 +249,7 @@ function renderDetail(d) {
 
   $("#detail").innerHTML = `<div class="detail ${ui.fresh ? "enter" : ""}">
     <header class="d-head">
+      <button type="button" class="back-link" data-back aria-label="Back to the case list"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M8.5 3L4.5 7l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>All cases</button>
       <div class="crumbs">${c.order_number ? `Order ${esc(c.order_number)}${c.line_number ? `/${esc(c.line_number)}` : ""} · ` : ""}${rank ? `Chase Priority #${rank} · ` : ""}${esc(c.case_id)} · ${esc(label(c.bundle))}</div>
       <h2>${esc(s?.name || c.supplier_id)}<span class="sep">/</span><span class="part">${esc(c.part_name || c.part_id || "")}</span></h2>
       <div class="meta">${triggerChip(c)}${stateTag(c)}${tries(c.followup_attempts)}
@@ -338,6 +340,7 @@ $("#detail").addEventListener("submit", async (e) => {
 });
 
 $("#detail").addEventListener("click", async (e) => {
+  if (e.target.closest("[data-back]")) return showTab("cases");
   if (e.target.closest("[data-reopen]")) return openCase(ui.selected);
   const b = e.target.closest("[data-act]");
   if (!b) return;
