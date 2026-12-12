@@ -397,6 +397,67 @@ def events(limit: int = 50):
                                          "order by seq desc limit ?", (limit,))]
 
 
+# inbox: what the agent needs from the human, and what it did ----------------------
+def _json(v):
+    try:
+        return json.loads(v) if isinstance(v, str) else v
+    except ValueError:
+        return None
+
+
+@app.get("/api/inbox")
+def inbox(limit: int = 40):
+    """`needs`: every case waiting on a human (approval, question, escalation) with what the human must decide.
+    `updates`: the agent's recent actions and its own words, newest first."""
+    con, cl = cases_db(), claims()
+    ro, ships = run_out(cl), shipments(cl)
+    sups, names, stoppers = suppliers(cl), part_names(cl), line_stoppers(cl, ro, ships)
+    cases = {c["case_id"]: c for c in map(cs.case_dict, con.execute('select * from "case"').fetchall())}
+
+    def head(c: dict) -> dict:
+        s = summary(c, sups, names, ro, stoppers, 0, False)
+        return {k: s[k] for k in ("case_id", "supplier_id", "supplier_name", "part_name", "order_number", "line_number",
+                                  "run_out_day", "line_stopper", "need_date")}
+
+    needs = []
+    for c in cases.values():
+        if c["state"] != "awaiting_human":
+            continue
+        kind = c.get("human_reason") or "escalation"
+        item = {**head(c), "kind": kind, "since": c.get("updated_at")}
+        if kind == "approval":
+            d = draft_of(con, c)
+            item["draft"] = {"message_id": d["message_id"], "subject": d["subject"], "body": d["body_text"]} if d else None
+        elif kind == "question":
+            item["questions"] = [{"qid": q["qid"], "text": q["text"]} for q in cs.list_questions(con, c["case_id"]) if q["status"] == "open"]
+        pa = c.get("pending_action") if isinstance(c.get("pending_action"), dict) else {}
+        e = con.execute("select * from escalation where escalation_id=?", (pa.get("escalation_id"),)).fetchone() if pa.get("escalation_id") else None
+        if e:   # a commitment or a Supplier switch waits here with the agent's brief; no draft is held
+            e = dict(e)
+            item["escalation"] = {"reason": e["reason"], "brief": e["brief"], "owner": e["owner"], "recommended": e["recommended"],
+                                  "options": _json(e["options"]) or [], "flags": _json(e["flags"]) or []}
+        needs.append(item)
+    needs.sort(key=lambda n: (not n["line_stopper"], n["run_out_day"] or n["need_date"] or "9999", n["case_id"]))
+
+    updates = [{"ts": r["ts"], "kind": "action", "case_id": r["case_id"], "actor": r["actor"], "tool": r["tool"],
+                "decision": r["decision"], "state_after": r["state_after"], "error": r["error"]}
+               for r in con.execute("select ts, case_id, actor, tool, decision, state_after, error from audit_log order by seq desc limit ?", (limit,))]
+    if SESSION_LOG.is_file():
+        for line in SESSION_LOG.read_text(encoding="utf-8").splitlines()[-400:]:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("kind") == "agent_message" and e.get("text"):
+                updates.append({"ts": e["ts"], "kind": "say", "case_id": e.get("case_id"), "actor": f"agent:{e.get('agent_id', '')}", "text": e["text"]})
+    updates = sorted(updates, key=lambda u: u["ts"], reverse=True)[:limit]
+    for u in updates:
+        c = cases.get(u.get("case_id"))
+        if c:
+            u.update({k: v for k, v in head(c).items() if k in ("supplier_name", "part_name", "order_number")})
+    return {"needs": needs, "updates": updates}
+
+
 # data ----------------------------------------------------------------------------
 @app.get("/api/meta")
 def meta():

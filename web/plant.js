@@ -4,7 +4,7 @@
 // panel on the right shows that location's overview. Esc or the close button flies back out.
 import * as THREE from "three";
 import { routeGlobe, latLon } from "../globes/globes.js";
-import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink } from "./app.js";
+import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink, setDash } from "./app.js";
 
 const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e6dcee", none: "#6f6779" }; // same values as style.css
 const ACCENT = "#ffcda7", SHIP = "#c9b3ff", PORT = "#aaa2b3";
@@ -37,6 +37,19 @@ const glow = sprite((x) => {
   grd.addColorStop(0, "rgba(255,255,255,1)"); grd.addColorStop(0.25, "rgba(255,255,255,.55)"); grd.addColorStop(1, "rgba(255,255,255,0)");
   x.fillStyle = grd; x.fillRect(0, 0, 96, 96);
 });
+// how a Shipment travels, as a white silhouette the marker colour tints; an unknown mode stays a dot.
+// Plane and truck: Font Awesome Free (fontawesome.com, CC BY 4.0). Ship: "Cargo ship" by Delapouite (game-icons.net, CC BY 3.0).
+const MODE_SHAPE = {
+  air: { box: [576, 512], d: "M482.3 192c34.2 0 93.7 29 93.7 64c0 36-59.5 64-93.7 64H365.7L265.2 495.9c-5.7 10-16.3 16.1-27.8 16.1h-56.2c-10.6 0-18.3-10.2-15.4-20.4l49-171.6H112l-43.2 57.6c-3 4-7.8 6.4-12.8 6.4H14c-7.8 0-14-6.3-14-14c0-1.3.2-2.6.5-3.9L32 256L.5 145.9c-.4-1.3-.5-2.6-.5-3.9c0-7.8 6.3-14 14-14h42c5 0 9.8 2.4 12.8 6.4L112 192h102.9l-49-171.6c-3-10.2 4.7-20.4 15.3-20.4h56.2c11.5 0 22.1 6.2 27.8 16.1L365.7 192z" },
+  sea: { box: [512, 512], d: "M80 23v18h23v14h18V41h23V23zm-8.2 50L42.38 279H135V144.5H95.5v-49H135V73zM185 137v46h78v-46zm96 0v46h78v-46zm96 0v46h78v-46zm-192 64v46h78v-46zm96 0v46h78v-46zm96 0v46h78v-46zm-192 64v46h78v-46zm96 0v46h19.3l32-32H359v-14zm96 0v14h78v-14zM27.22 297l24.11 108.5C76.75 398.1 105.7 391 128 391c24.2 0 46.2 8.6 67.2 16.6s41 15.4 60.8 15.4s39.8-7.4 60.8-15.4c19-7.2 38.9-15 60.5-16.4l-44.1-14.7l5.6-17l36.2 12V345h-17v-18h17v-30h-35.3l-32 32H154.4l-16-32zM393 297v30h17v18h-17v26.5l36.2-12l5.6 17l-44 14.7c12.1.7 25.7 3.1 39.4 6.2c5.4-7.1 10.8-15.3 16.1-24c14.9-24.9 28.2-53.9 36.8-76.4zM128 407c-24.2 0-56.26 8.3-83.09 16.4c-10.02 3-19.26 6-26.91 8.7v19c8.36-3 19.57-6.7 32.11-10.5C76.28 432.7 108.2 425 128 425s39.8 7.4 60.8 15.4s43 16.6 67.2 16.6s46.2-8.6 67.2-16.6s41-15.4 60.8-15.4s51.7 7.7 77.9 15.6c12.5 3.8 23.7 7.5 32.1 10.5v-19c-7.7-2.6-16.9-5.7-26.9-8.7c-26.8-8.1-58.9-16.4-83.1-16.4s-46.2 8.6-67.2 16.6s-41 15.4-60.8 15.4s-39.8-7.4-60.8-15.4s-43-16.6-67.2-16.6m0 36c-24.2 0-56.26 8.3-83.09 16.4c-10.02 3-19.26 6-26.91 8.7v19c8.36-3 19.57-6.7 32.11-10.5C76.28 468.7 108.2 461 128 461s39.8 7.4 60.8 15.4s43 16.6 67.2 16.6s46.2-8.6 67.2-16.6s41-15.4 60.8-15.4s51.7 7.7 77.9 15.6c12.5 3.8 23.7 7.5 32.1 10.5v-19c-7.7-2.6-16.9-5.7-26.9-8.7c-26.8-8.1-58.9-16.4-83.1-16.4s-46.2 8.6-67.2 16.6s-41 15.4-60.8 15.4s-39.8-7.4-60.8-15.4s-43-16.6-67.2-16.6" },
+  road: { box: [640, 512], d: "M64 32C28.7 32 0 60.7 0 96v304c0 44.2 35.8 80 80 80c26.2 0 49.4-12.6 64-32c14.6 19.4 37.8 32 64 32c44.2 0 80-35.8 80-80c0-5.5-.6-10.8-1.6-16h163.2c-1 5.2-1.6 10.5-1.6 16c0 44.2 35.8 80 80 80s80-35.8 80-80c0-5.5-.6-10.8-1.6-16h1.6c17.7 0 32-14.3 32-32v-90.3c0-9.2-3.2-18.2-9-25.3l-58.8-71.8c-10.6-13-26.5-20.5-43.3-20.5L480 144V96c0-35.3-28.7-64-64-64zm521 224H480v-64h48.8c2.4 0 4.7 1.1 6.2 2.9zm-57 112a32 32 0 1 1 0 64a32 32 0 1 1 0-64m-352 32a32 32 0 1 1 64 0a32 32 0 1 1-64 0m-96-32a32 32 0 1 1 0 64a32 32 0 1 1 0-64" },
+};
+const MODE_ICON = Object.fromEntries(Object.entries(MODE_SHAPE).map(([m, { box: [w, h], d }]) => [m, sprite((x) => {
+  const k = 92 / Math.max(w, h);  // fit the shape's own box into the 96px sprite, centred
+  x.translate(48 - w * k / 2, 48 - h * k / 2); x.scale(k, k); x.fillStyle = "#fff"; x.fill(new Path2D(d));
+})]));
+document.querySelector(".legend")?.insertAdjacentHTML("beforeend", Object.entries(MODE_SHAPE).map(([m, { box: [w, h], d }]) =>
+  `<span><svg viewBox="0 0 ${w} ${h}" width="15" height="13" fill="${SHIP}" style="vertical-align:-2px;margin-right:5px"><path d="${d}"/></svg>By ${m}</span>`).join(""));
 const ringTex = sprite((x) => { x.strokeStyle = "#fff"; x.lineWidth = 6; x.beginPath(); x.arc(48, 48, 40, 0, Math.PI * 2); x.stroke(); });
 
 function points(list, size, map = disc, extra = {}) {
@@ -306,8 +319,19 @@ dossier.addEventListener("click", (e) => {
 });
 document.getElementById("places-list").addEventListener("click", (e) => {
   const t = e.target.closest("[data-fly]");
-  if (t) focus(t.dataset.fly);
+  if (!t) return;
+  setDash(false);   // the dashboard turns back into the globe, which flies to the place as it grows
+  focus(t.dataset.fly);
 });
+
+// the dashboard replaces the globe: leave any zoomed-in place first and give it a spin on the way out
+export function enterDash() {
+  if (!g) return;
+  if (focusKey) unfocus();
+  setHover(null);
+  g.kick?.(5);
+}
+export function leaveDash() { g?.kick?.(-4); }
 document.getElementById("place-search").addEventListener("input", () => renderPlaces());
 
 // ---- draw -----------------------------------------------------------------------------------
@@ -363,7 +387,9 @@ function draw() {
   }
 
   layer.add(points(Object.values(ports).map((p) => ({ pos: p.pos, color: p.color })), 6));
-  layer.add(points(ships.map((p) => ({ pos: p.pos, color: p.color })), 8));
+  for (const mode of new Set(ships.map((p) => p.data.mode)))  // plane, ship or truck per Shipment
+    layer.add(points(ships.filter((p) => p.data.mode === mode).map((p) => ({ pos: p.pos, color: p.color })),
+      MODE_ICON[mode] ? 22 : 8, MODE_ICON[mode] ?? disc));
   layer.add(points(Object.values(sp).map((p) => ({ pos: p.pos, color: p.color })), 11));
   if (pp) {
     layer.add(points([{ pos: pp.pos, color: ACCENT }], 26, glow, { blending: THREE.AdditiveBlending }));
@@ -383,7 +409,8 @@ function draw() {
 
   const moving = data.shipments.filter((s) => !s.arrived).length;
   const stoppers = parts.reduce((n, p) => n + p.line_stoppers.length, 0);
-  document.getElementById("globe-head").innerHTML = `<span><b>${moving}</b> on the way</span><span class="${stoppers ? "risk-high" : ""}"><b>${stoppers}</b> Line Stoppers</span>
+  const head = document.getElementById("globe-head");
+  head.innerHTML = `<span><b>${moving}</b> on the way</span><span class="${stoppers ? "risk-high" : ""}"><b>${stoppers}</b> Line Stoppers</span>
     <span><b>${data.suppliers.length}</b> Suppliers${sups.length < data.suppliers.length ? ` <span class="muted">(${sups.length} on the map)</span>` : ""}</span>`;
   renderPlaces();
   renderParts({ parts, hint: data.partsHint });
