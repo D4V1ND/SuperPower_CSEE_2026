@@ -23,6 +23,9 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from dotenv import load_dotenv
+
+load_dotenv()   # before the imports below read the environment (DATA_ROOT, CLAIMS_DB, OPENAI_API_KEY, SMTP_*)
 
 from data_factory import backend
 
