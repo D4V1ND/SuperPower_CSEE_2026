@@ -94,8 +94,10 @@ function arcPoints(a, b, lift = 0) {
     return A.clone().lerp(B, s).normalize().multiplyScalar(1.004 + Math.sin(Math.PI * s) * (0.02 + ang * (0.11 + lift)));
   });
 }
-const line = (pts, color, opacity) => new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
-  new THREE.LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
+// a lane is a thin tube: WebGL draws plain lines 1 px wide whatever you ask, too faint on a light globe
+const line = (pts, color, opacity, radius = 0.0024) => new THREE.Mesh(
+  new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), Math.max(16, pts.length * 2), radius, 6, false),
+  new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
 
 // ---- globe ----------------------------------------------------------------------------------
 function init() {
@@ -174,6 +176,7 @@ function setHover(p, mx = 0, my = 0) {
   g.canvas.style.cursor = p ? "pointer" : "grab";
   tip.hidden = !p;
   if (hoverRing) hoverRing.visible = !!p && p.key !== focusKey;
+  if (!focusKey) lightLanes(p?.key);
   if (!p) return;
   hoverRing.position.copy(p.pos);
   tip.innerHTML = tipHtml(p);
@@ -258,13 +261,21 @@ function unfocus() {
   document.querySelectorAll(".place.on").forEach((b) => b.classList.remove("on"));
 }
 
+// the lanes of the hovered or focused location come forward in full colour, the rest step back
+function lightLanes(key) {
+  for (const l of legs) {
+    const on = key && l.keys.has(key);
+    l.obj.material.opacity = !key ? l.base : on ? 0.95 : 0.07;
+    l.obj.material.color.set(on ? l.hot : l.color);
+    l.obj.renderOrder = on ? 1 : 0;
+  }
+}
+
 // lanes and labels that do not belong to the focused location step back
 function applyFocus() {
   const rel = focusKey ? related.get(focusKey) || new Set() : null;
-  for (const l of legs) {
-    const on = !focusKey || l.keys.has(focusKey);
-    l.obj.material.opacity = focusKey ? (on ? 0.8 : 0.05) : l.base;
-  }
+  lightLanes(focusKey || hover?.key);
+
   for (const l of labels) l.show = focusKey ? l.key === focusKey || rel.has(l.key) || l.kind === "plant" : l.kind !== "port";
   document.querySelector(".legend")?.classList.toggle("dim", !!focusKey);
 }
@@ -420,9 +431,10 @@ function draw() {
     }
   }
   for (const leg of legMap.values()) {
-    const risk = worst(leg.risks), base = leg.arrived ? 0.1 : risk === "none" || risk === "low" ? 0.26 : 0.45;
-    const obj = line(arcPoints(leg.a, leg.b), risk === "none" ? SHIP : RISK[risk], base);
-    layer.add(obj); legs.push({ obj, keys: leg.keys, base });
+    const risk = worst(leg.risks), base = leg.arrived ? 0.16 : risk === "none" || risk === "low" ? 0.42 : 0.7;
+    const color = risk === "none" || risk === "low" ? SHIP : RISK[risk];
+    const obj = line(arcPoints(leg.a, leg.b), color, base);
+    layer.add(obj); legs.push({ obj, keys: leg.keys, base, color, hot: risk === "high" || risk === "medium" ? RISK[risk] : ACCENT });
   }
 
   layer.add(points(Object.values(ports).map((p) => ({ pos: p.pos, color: p.color })), 6));
