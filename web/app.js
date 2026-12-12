@@ -19,7 +19,7 @@ const VIEWS = {
 };
 
 const ui = { cases: null, error: null, view: "active", selected: null, cursor: null, supplier: null,
-  meta: { today: null, hints: [], max_attempts: null }, justSent: false, fresh: false, tab: "overview" };
+  meta: { today: null, hints: [], max_attempts: null }, justSent: false, fresh: false, tab: "cases", backTo: "cases" };
 
 export async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
@@ -27,6 +27,35 @@ export async function api(path, opts = {}) {
   if (!r.ok) throw new Error(body.detail || `${r.status} ${r.statusText}`);
   return body;
 }
+
+// A notification, like macOS: top right, slides in, waits while the pointer is on it, click opens the case.
+export function notify({ title, body = "", tone = "ok", caseId = null, ms = 7000 }) {
+  const box = $("#notes");
+  const n = document.createElement("div");
+  n.className = `note ${tone}`; n.setAttribute("role", "status");
+  n.innerHTML = `<span class="n-ic" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 18 18" fill="none"><circle cx="9" cy="9" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 9h13M9 2.5c-2.2 2-3.2 4.2-3.2 6.5s1 4.5 3.2 6.5M9 2.5c2.2 2 3.2 4.2 3.2 6.5s-1 4.5-3.2 6.5" stroke="currentColor" stroke-width="1.5"/></svg></span>
+    <div class="n-body"><div class="n-top"><b>${esc(title)}</b><time>now</time></div>${body ? `<div class="n-sub">${esc(body)}</div>` : ""}</div>
+    <button class="n-x" aria-label="Dismiss"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M2 2l6 6M8 2l-6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>`;
+  let timer;
+  const close = () => { clearTimeout(timer); n.classList.add("out"); setTimeout(() => n.remove(), 240); };
+  const arm = () => { clearTimeout(timer); timer = setTimeout(close, ms); };
+  n.addEventListener("pointerenter", () => clearTimeout(timer));
+  n.addEventListener("pointerleave", arm);
+  n.addEventListener("click", (e) => { if (e.target.closest(".n-x")) return close(); close(); if (caseId) openCase(caseId); });
+  box.prepend(n);
+  while (box.children.length > 3) box.lastElementChild.remove();
+  arm();
+}
+const caseName = (id) => { const c = (ui.cases || []).find((x) => x.case_id === id); return c ? [c.supplier_name, c.part_name].filter(Boolean).join(" / ") : id; };
+const afterRun = (r) => {   // what a finished agent run means for the person
+  if (r.error) return { title: "Agent stopped", body: r.error, tone: "err" };
+  if (r.skipped) return { title: "Nothing to run", body: r.state === "awaiting_human" ? "This case is waiting for a person." : "This case is closed.", tone: "ok" };
+  const w = { approval: "A draft is ready for your approval.", question: "The agent has a question for you.", escalation: "The agent needs your decision." };
+  const text = r.state === "awaiting_human" ? w[r.human_reason] || "The agent needs you."
+    : r.state === "awaiting_reply" ? "Waiting for the supplier's reply."
+    : r.state === "closed" ? `Closed: ${label(r.outcome || "done")}.` : `State: ${label(r.state)}.`;
+  return { title: "Agent finished", body: text, tone: r.state === "awaiting_human" ? "accent" : "ok" };
+};
 
 function toast(text, err = false) {
   const t = $("#toast");
@@ -173,6 +202,7 @@ document.addEventListener("keydown", (e) => {
   else if (listing && e.key === "Enter" && ui.cursor && !e.target.closest("button, a")) { e.preventDefault(); openCase(ui.cursor); }
   else if (e.key === "Escape" && !e.defaultPrevented) {   // plant.js takes Esc first when a location is zoomed in
     if (ui.supplier && listing) { ui.supplier = null; renderBoard(); }
+    else if (dashOpen() && ui.tab === "detail") showTab(ui.backTo || "cases");
     else if (dashOpen()) setDash(false);
   }
 });
@@ -224,6 +254,7 @@ function detailSkeleton() {
 export async function openCase(id) {
   const first = ui.selected !== id;
   ui.selected = id; ui.cursor = id;
+  if (ui.tab !== "detail") ui.backTo = dashOpen() ? ui.tab : "cases";   // the back arrow returns to where the case was opened from
   if (first) ui.fresh = true; // the detail card animates in only when a different case opens
   showTab("detail");
   renderBoard();
@@ -248,6 +279,7 @@ function renderDetail(d) {
 
   $("#detail").innerHTML = `<div class="detail ${ui.fresh ? "enter" : ""}">
     <header class="d-head">
+      <button class="icon-btn small back-btn" data-back aria-label="Back" title="Back"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13 8H3M7.5 3.5L3 8l4.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <div class="crumbs">${c.order_number ? `Order ${esc(c.order_number)}${c.line_number ? `/${esc(c.line_number)}` : ""} · ` : ""}${rank ? `Chase Priority #${rank} · ` : ""}${esc(c.case_id)} · ${esc(label(c.bundle))}</div>
       <h2>${esc(s?.name || c.supplier_id)}<span class="sep">/</span><span class="part">${esc(c.part_name || c.part_id || "")}</span></h2>
       <div class="meta">${triggerChip(c)}${stateTag(c)}${tries(c.followup_attempts)}
@@ -338,6 +370,7 @@ $("#detail").addEventListener("submit", async (e) => {
 });
 
 $("#detail").addEventListener("click", async (e) => {
+  if (e.target.closest("[data-back]")) return showTab(ui.backTo || "cases");
   if (e.target.closest("[data-reopen]")) return openCase(ui.selected);
   const b = e.target.closest("[data-act]");
   if (!b) return;
@@ -346,7 +379,7 @@ $("#detail").addEventListener("click", async (e) => {
   const id = encodeURIComponent(ui.selected);
   const ok = await busy(b, async () => {
     const r = await api(`/api/cases/${id}/${act}`, { method: "POST", body: "{}" });
-    if (act === "run") toast(r.error ? `Agent stopped: ${r.error}` : `Agent: ${label(r.state || r.action || "done")}`, !!r.error);
+    if (act === "run") notify({ ...afterRun(r), body: `${caseName(ui.selected)}: ${afterRun(r).body}`, caseId: ui.selected });
     else toast({ takeover: "You own this case now", close: "Case closed", approve: "Sent to the Supplier" }[act]);
   });
   if (ok && act === "approve") ui.justSent = true;
@@ -399,8 +432,9 @@ async function loadEvents() {
 
 $("#run").addEventListener("click", (e) => busy(e.target, async () => {
   const r = await api("/api/run", { method: "POST" });
-  const counts = Object.entries(r.counts || r).filter(([, v]) => typeof v === "number").map(([k, v]) => `${label(k)} ${v}`).join(" · ");
-  toast(`Cycle done${counts ? ` · ${counts}` : ""}`);
+  const runs = r.runs || [], held = runs.filter((x) => x.state === "awaiting_human").length;
+  notify({ title: "Cycle finished", tone: held ? "accent" : "ok",
+    body: `${runs.length} ${runs.length === 1 ? "case" : "cases"} run${r.opened?.length ? `, ${r.opened.length} new` : ""}${held ? `, ${held} waiting for you` : ""}.` });
   await refresh();
 }));
 
@@ -421,14 +455,14 @@ export function setDash(open) {
 }
 export function showTab(name) {
   ui.tab = name;
-  const section = name === "detail" ? "cases" : name;
+  const section = name === "detail" ? ui.backTo || "cases" : name;
   const tabs = [...document.querySelectorAll(".view")];
   tabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === section));
   for (const p of ["overview", "places", "cases-pane", "detail", "data"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
   if (name === "data") loadData();
   setDash(true);
 }
-$("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab === "detail" && !ui.selected ? "overview" : ui.tab)));
+$("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab)));
 $("#dash-close").addEventListener("click", () => setDash(false));
 $("#home").addEventListener("click", async () => {   // home: back to the globe; already there, a fresh page
   const zoomed = await plant().then((m) => m.isZoomed()).catch(() => false);
@@ -446,8 +480,17 @@ const KIND = {
   question: { title: "Your answer is needed", tone: "warn" },
   escalation: { title: "Your decision is needed", tone: "high" },
 };
+let seenNeeds = null;
 async function loadInbox() {
   try { inbox = await api("/api/inbox"); } catch { return; }
+  const ids = new Set(inbox.needs.map((n) => n.case_id));
+  if (seenNeeds) {   // the agent paused a case for the person since the last look
+    const fresh = inbox.needs.filter((n) => !seenNeeds.has(n.case_id));
+    for (const n of fresh.slice(0, 2)) notify({ title: (KIND[n.kind === "approval" && !n.draft ? "decision" : n.kind] || KIND.escalation).title,
+      body: [n.supplier_name, n.part_name].filter(Boolean).join(" / "), tone: "accent", caseId: n.case_id });
+    if (fresh.length > 2) notify({ title: `${fresh.length - 2} more need you`, tone: "accent" });
+  }
+  seenNeeds = ids;
   renderInbox();
 }
 const orderRef = (n) => n.order_number ? `Order ${esc(n.order_number)}${n.line_number ? `/${esc(n.line_number)}` : ""}` : "";
