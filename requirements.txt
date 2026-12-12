@@ -11,3 +11,5 @@ httpx
 pytest
 pyyaml
 mcp
+langfuse>=5.3
+openinference-instrumentation-openai-agents>=2.9

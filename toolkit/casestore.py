@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS message(
 CREATE UNIQUE INDEX IF NOT EXISTS message_idem ON message(case_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS open_question(
   qid TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES "case", text TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'open', answer TEXT, asked_at TEXT NOT NULL, answered_at TEXT);
+  status TEXT NOT NULL DEFAULT 'open', answer TEXT, asked_at TEXT NOT NULL, answered_at TEXT, options TEXT);
 CREATE TABLE IF NOT EXISTS case_candidate(
   case_id TEXT NOT NULL REFERENCES "case", supplier_id TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'proposed', evidence TEXT, offer TEXT, updated_at TEXT NOT NULL,
@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS escalation(
   escalation_id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES "case", reason TEXT NOT NULL, flags TEXT,
   brief TEXT, options TEXT, recommended TEXT, evidence TEXT, owner TEXT, status TEXT NOT NULL DEFAULT 'open',
   created_at TEXT NOT NULL);
+-- A person's approval of exact new terms (an escalation option with figures). It lets exactly one Supplier email
+-- with those figures through the financial rule; used_message_id marks it spent.
+CREATE TABLE IF NOT EXISTS approval(
+  approval_id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL REFERENCES "case", escalation_id TEXT,
+  approver TEXT NOT NULL, role TEXT, terms TEXT NOT NULL, reply_message_id TEXT, at TEXT NOT NULL,
+  used_message_id TEXT);
 CREATE TABLE IF NOT EXISTS audit_log(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, case_id TEXT, run_id TEXT,
   actor TEXT NOT NULL, bundle TEXT, tool TEXT, side_effect TEXT, decision TEXT,
@@ -108,6 +114,10 @@ def connect(path: str = ":memory:") -> sqlite3.Connection:
     if path != ":memory:":
         con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
+    try:   # ponytail: the one column added after release; a migration list if more follow
+        con.execute("ALTER TABLE open_question ADD COLUMN options TEXT")
+    except sqlite3.OperationalError:
+        pass   # already there
     con.commit()
     return con
 
@@ -266,6 +276,17 @@ def legal_targets(state: str, actor: str = "agent") -> list[str]:
     return sorted(t for (f, t), who in _T.items() if f == state and kind in who)
 
 
+QUESTION_CAP = 3   # questions to people per case; a Supplier chase has its own cap and does not count
+
+
+def questions_asked(con: sqlite3.Connection, case_id: str) -> int:
+    """How often the case has asked people: every pause for a person (a decision, a draft to approve, a question,
+    a stalled agent), not a person's own takeover and not the hand-over after the cap."""
+    return con.execute("SELECT COUNT(*) FROM audit_log WHERE case_id=? AND decision='transition' AND "
+                       "state_after='awaiting_human' AND COALESCE(tool,'') NOT IN ('takeover','question_cap')",
+                       (case_id,)).fetchone()[0]
+
+
 def transition(con: sqlite3.Connection, case_id: str, to_state: str, *, actor: str, note: str = "",
                outcome: str | None = None, expected_version: int | None = None,
                human_reason: str | None = None, pending_action: Any = None,
@@ -327,6 +348,12 @@ def transition(con: sqlite3.Connection, case_id: str, to_state: str, *, actor: s
             raise Invalid("awaiting_human needs reason approval|question|escalation")
         if human_reason == "approval" and cur not in _APPROVAL_FROM:
             raise illegal("approval pauses start from opened, reply_received or sourcing")
+        if tool != "takeover" and questions_asked(con, case_id) >= QUESTION_CAP:
+            # A 4th question is not asked: the case goes to its owner with what is known and what is still open
+            # (app/colleagues.pending writes that summary). Nothing is emailed; the audit row says question_cap.
+            pending_action = {**(pending_action if isinstance(pending_action, dict) else {}),
+                              "handover": note or "the agent needs a person"}
+            tool = "question_cap"
         updates.update(human_reason=human_reason, return_state=cur, pending_action=_j(pending_action))
     elif cur == "awaiting_human" and to_state != "closed":
         if to_state == "awaiting_reply" and row["human_reason"] != "approval" and kind == "system":
@@ -438,11 +465,12 @@ def case_append_inbound(con: sqlite3.Connection, *, case_id: str, supplier_id: s
 
 # ---------------------------------------------------------------- questions / candidates
 
-def add_question(con: sqlite3.Connection, case_id: str, text: str, now: datetime | None = None) -> dict:
+def add_question(con: sqlite3.Connection, case_id: str, text: str, now: datetime | None = None,
+                 options: list[str] | None = None) -> dict:
     n = con.execute("SELECT COUNT(*) FROM open_question WHERE case_id=?", (case_id,)).fetchone()[0] + 1
     qid = f"{case_id}-Q{n}"
-    con.execute("INSERT INTO open_question(qid,case_id,text,asked_at) VALUES (?,?,?,?)",
-                (qid, case_id, text, _ts(_now(now))))
+    con.execute("INSERT INTO open_question(qid,case_id,text,asked_at,options) VALUES (?,?,?,?,?)",
+                (qid, case_id, text, _ts(_now(now)), _j(options) if options else None))
     con.commit()
     return dict(con.execute("SELECT * FROM open_question WHERE qid=?", (qid,)).fetchone())
 

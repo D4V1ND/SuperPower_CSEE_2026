@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import traceback
@@ -20,14 +21,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-load_dotenv()   # before the imports below read the environment (DATA_ROOT, CLAIMS_DB, OPENAI_API_KEY, SMTP_*)
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")   # before the imports below read the environment (DATA_ROOT, CLAIMS_DB, OPENAI_API_KEY, SMTP_*)
 
 from data_factory import backend
 
@@ -39,7 +39,6 @@ from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
 
 ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT / ".env")  # the agents (OpenAI SDK) and the mail transport read their keys from os.environ
 CLAIMS_DB = data_path("CLAIMS_DB", "data/served.sqlite")
 os.environ.setdefault("CLAIMS_DB", str(CLAIMS_DB))  # the agent reads the served copy too: the pipeline deletes claims.sqlite on each rebuild
 CASE_DB = data_path("CASE_DB", "data/cases.sqlite")
@@ -82,6 +81,7 @@ def read_inbox_every(seconds: float) -> None:
             if os.environ.get("ASK_COLLEAGUES", "1") != "0":
                 answered = colleagues.read_answers(tm.case_db, out["unmatched"], DATA_ROOT,
                                                    lambda *a, tm=tm: apply_reply(tm, *a))
+                answered += colleagues.apply_defaults(tm.case_db, lambda *a, tm=tm: apply_reply(tm, *a))
                 # ponytail: mail to colleagues skips the agent's mail review (it is built from the escalation, not
                 # written freely); route it through tm.outbox if that review should see internal mail too.
                 raw = getattr(tm.outbox, "inner", tm.outbox)
@@ -108,6 +108,15 @@ def read_inbox_every(seconds: float) -> None:
 
 
 app = FastAPI(title="SuperPower", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def revalidate_ui_files(request: Request, call_next):
+    """The UI is plain files that change under the browser; make it recheck them (ETag) instead of keeping a stale copy."""
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 # Data pipeline (pipeline.py, radar.py via backend.py): read from data/served.sqlite.
 app.get("/api/radar")(backend.run_out_days)
@@ -280,6 +289,11 @@ def draft_of(con, case: dict) -> Optional[dict]:
     return dict(r) if r else None
 
 
+def _running_cases() -> set:
+    """Cases whose agent is working now. Nothing runs if the runner was never loaded."""
+    return getattr(sys.modules.get("agent_factory.runner"), "RUNNING", set())
+
+
 def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool, auto: bool = False) -> dict:
     part = case.get("part_id")
     r = ro.get(part) or {}
@@ -294,6 +308,7 @@ def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool, 
         "open_questions": questions,
         "pending_draft": draft,
         "auto_run": auto,
+        "running": case["case_id"] in _running_cases(),
     }
 
 
@@ -449,23 +464,51 @@ def decide(case_id: str, body: dict = Body(...)):
     e = con.execute("select * from escalation where escalation_id=?", (eid,)).fetchone() if eid else None
     if case["state"] != "awaiting_human" or not e:
         raise HTTPException(409, "this case has no open escalation")
-    opt = next((o for o in json.loads(e["options"] or "[]") if o.get("key") == body.get("option")), None)
+    own = str(body.get("answer") or "").strip()
+    if own:   # the person's own words instead of one of the agent's options
+        opt = {"key": "own_answer", "label": own[:1500], "consequence": "", "own": True}
+    else:
+        opt = next((o for o in json.loads(e["options"] or "[]") if o.get("key") == body.get("option")), None)
     if not opt:
         raise HTTPException(400, "unknown option")
     return apply_decision(con, case, e, opt, _who(body))
 
 
-def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
-    """One option of an escalation, chosen by a person in the app or by email."""
-    case_id, note = case["case_id"], f"{who} chose: {opt['label']}"
+def apply_decision(con, case: dict, e, opt: dict, who: str, by: Optional[dict] = None) -> dict:
+    """One option of an escalation, chosen by a person in the app or by email (by: their role and reply message).
+    An option with exact figures (terms) is an approval: by email it must be within the person's limit in the
+    approval policy, else the decision moves to the role that may approve it."""
+    case_id, note, terms = case["case_id"], f"{who} {'answered' if opt.get('own') else 'chose'}: {opt['label']}", opt.get("terms")
+    if terms and by:
+        t = case.get("original_terms") or {}
+        # ponytail: qty x unit price in the order's currency, compared with the policy's EUR limits as if EUR. Too strict
+        # (never too lax) for CNY, INR and USD; add exchange rates when a currency above EUR (GBP, CHF) shows up.
+        value = float(terms.get("quantity") or t.get("quantity") or 0) * float(terms.get("unit_price") or t.get("unit_price") or 0)
+        if value >= colleagues.limit(DATA_ROOT, by["role"]):
+            need = colleagues.approver(DATA_ROOT, value)
+            con.execute("update escalation set owner=? where escalation_id=?", (need, e["escalation_id"]))
+            cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision="above_limit",
+                           input={"option": opt["key"], "role": by["role"], "order_value": value, "needs": need})
+            return {"refused": f"above_limit: needs {need}"}
     cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision=opt["key"], input={"option": opt})
     con.execute("update escalation set status='decided' where escalation_id=?", (e["escalation_id"],))
+    con.execute("update approval set used_message_id='superseded' where case_id=? and used_message_id is null", (case_id,))
+    if terms:   # lets exactly one Supplier email with these figures through the financial rule (toolkit/policy.py)
+        # ponytail: the app has no sign-in, so a choice made there carries no role and no limit check
+        con.execute("insert into approval(case_id, escalation_id, approver, role, terms, reply_message_id, at) "
+                    "values (?,?,?,?,?,?,?)", (case_id, e["escalation_id"], who, (by or {}).get("role"),
+                                               json.dumps(terms), (by or {}).get("reply_id"), cs._ts(cs._now(None))))
+        cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision="approval", output=terms,
+                       commit=False)
     con.commit()
     # ponytail: the agent names the option keys; "close" in the key means close. Add an explicit flag to the options if this misfires.
     if "close" in opt["key"]:
         return cs.transition(con, case_id, "closed", actor=f"human:{who}", outcome="resolved_by_human", note=note, tool="decide")
     q = cs.add_question(con, case_id, f"Escalation: {e['brief']}")
-    cs.answer_question(con, case_id, q["qid"], f"{opt['label']}. {opt.get('consequence') or ''}".strip())
+    cs.answer_question(con, case_id, q["qid"], f"The buyer's own instruction: {opt['label']}" if opt.get("own") else (
+        f"{opt['label']}. {opt.get('consequence') or ''}".strip() + (
+            f" Approved figures: {json.dumps(terms)}. Send exactly one reply_email (template accept) whose facts.values "
+            "carry new_price (and new_quantity) equal to them, naming no other figure." if terms else "")))
     # A choice that authorizes looking for other Suppliers needs the agent that can: supplier_fallback finds known
     # alternatives and sends them RFQs, and still escalates before any order or switch.
     # ponytail: read from the option's key and label; give options an explicit "next bundle" if this misfires.
@@ -478,17 +521,31 @@ def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
 ALT_SOURCING = re.compile(r"alternat|sourcing|other supplier|second source|backup supplier|\brfq\b|quot", re.I)
 
 
-def apply_reply(tm, con, case: dict, p: dict, text: str, who: str) -> Optional[str]:
-    """A colleague's emailed reply to what the case waits on (colleagues.pending). Returns what it did, or None when the
-    reply is unclear and the case waits for a person in the app."""
+def apply_reply(tm, con, case: dict, p: dict, text: str, who: str, by: Optional[dict] = None) -> Optional[str]:
+    """A colleague's emailed reply to what the case waits on (colleagues.pending). With several numbered points, each
+    answered point is applied on its own: the other questions first, the main point (which hands the case back) last.
+    Returns what it did, or None when the reply is unclear and the case waits for a person in the app."""
+    items = p.get("items") or [p]
+    if len(items) == 1:
+        return _apply_one(tm, con, case, p, text, who, by, main=True)
+    parts = colleagues.per_item(text, items)
+    did = {i: _apply_one(tm, con, case, items[i - 1], parts[i], who, by, main=i == 1) for i in sorted(parts, reverse=True)}
+    return ", ".join(f"{i}:{did[i]}" for i in sorted(did)) or None
+
+
+def _apply_one(tm, con, case: dict, p: dict, text: str, who: str, by: Optional[dict], main: bool) -> Optional[str]:
     cid = case["case_id"]
+    if p["kind"] == "done":
+        return "already answered"
     if p["kind"] == "question":
+        k = colleagues.choice(text, p["options"]) if p["options"] else None
+        text = next(o["label"] for o in p["options"] if o["key"] == k) if k else text
         if not text:
             return None
         cs.answer_question(con, cid, p["key"], text)
         cs.audit_write(con, actor=f"human:{who}", case_id=cid, tool="answer_question", decision="answered",
                        input={"qid": p["key"], "note": text})
-        if not any(q["status"] == "open" for q in cs.list_questions(con, cid)):
+        if main and not any(q["status"] == "open" for q in cs.list_questions(con, cid)):
             cs.transition(con, cid, "reply_received", actor=f"human:{who}", note=f"{who} answered", tool="colleague_answer")
         return "answered"
     k = colleagues.choice(text, p["options"])
@@ -498,7 +555,7 @@ def apply_reply(tm, con, case: dict, p: dict, text: str, who: str) -> Optional[s
         return None
     opt = next(o for o in p["options"] if o["key"] == k)
     if p["kind"] == "escalation":
-        apply_decision(con, case, p["row"], opt, who)
+        return apply_decision(con, case, p["row"], opt, who, by).get("refused") or k
     elif k == "approve":
         from toolkit.core import ToolError
         try:
@@ -510,7 +567,7 @@ def apply_reply(tm, con, case: dict, p: dict, text: str, who: str) -> Optional[s
                       note=f"{who} closed it by email", tool="colleague_answer")
     else:   # rewrite a draft, or go on after a pause: the agent reads the words as an answered question next run
         q = cs.add_question(con, cid, f"{p['title']}: {p['text'][:400]}")
-        cs.answer_question(con, cid, q["qid"], text)
+        cs.answer_question(con, cid, q["qid"], re.sub(r"^\W*[1-9](?!\d)[.):,]?\s*", "", text) or opt["label"])   # the words, not "2."
         cs.transition(con, cid, "reply_received", actor=f"human:{who}", note=f"{who} by email: {opt['label']}",
                       tool="colleague_answer")
     return k
@@ -533,6 +590,10 @@ def answer_case_question(case_id: str, qid: str, body: dict = Body(...)):
     if not str(body.get("answer", "")).strip():
         raise HTTPException(422, "answer is empty")
     con = cases_db()
+    p = colleagues.pending(con, cs.get_case(con, case_id)) or {"items": [{}]}
+    if p["items"][0].get("kind") == "pause" and p["items"][0]["key"] == qid:   # directions for a stuck (or handed-over) case
+        return {"did": apply_reply(None, con, cs.get_case(con, case_id), {**p["items"][0], "items": p["items"][:1]},
+                                   body["answer"].strip(), _who(body))}
     q = cs.answer_question(con, case_id, qid, body["answer"].strip())
     cs.audit_write(con, actor=f"human:{_who(body)}", case_id=case_id, tool="answer_question", decision="answered",
                    input={"qid": qid, "note": body["answer"].strip()})
@@ -542,8 +603,25 @@ def answer_case_question(case_id: str, qid: str, body: dict = Body(...)):
 @app.post("/api/cases/{case_id}/run")
 def run_one(case_id: str):  # sync def: FastAPI runs it in its threadpool
     cs.get_case(cases_db(), case_id)
-    from agent_factory.runner import run_case
+    from agent_factory.runner import RUNNING, run_case
+    if case_id in RUNNING:
+        raise HTTPException(409, "the agent is already running on this case")
     return run_case(case_id)
+
+
+@app.post("/api/sync")
+def sync_data():
+    """Sync: pull the portal, rebuild Claims and Run-out Days, publish, then open cases for what needs chasing.
+    Sends no mail; chasing stays with Run agent and auto-run."""
+    from agent_factory.detect import detect
+    from agent_factory.runner import make_manager
+    backend.refresh()
+    tm = make_manager()
+    try:
+        opened = detect(tm)
+    finally:
+        tm.claims_db.close()
+    return {"opened": len(opened), "cases": [c.get("case_id") for c in opened]}
 
 
 @app.post("/api/run")
@@ -590,8 +668,13 @@ def inbox(limit: int = 40):
         if kind == "approval":
             d = draft_of(con, c)
             item["draft"] = {"message_id": d["message_id"], "subject": d["subject"], "body": d["body_text"]} if d else None
-        elif kind == "question":
-            item["questions"] = [{"qid": q["qid"], "text": q["text"]} for q in cs.list_questions(con, c["case_id"]) if q["status"] == "open"]
+        # every open question shows on the card, whatever else waits: one card asks everything at once
+        item["questions"] = [{"qid": q["qid"], "text": q["text"], "options": _json(q["options"]) or []}
+                             for q in cs.list_questions(con, c["case_id"]) if q["status"] == "open"]
+        p = colleagues.pending(con, c) or {}
+        item.update(round=p.get("round"), cap=cs.QUESTION_CAP, default=p.get("default"),
+                    pause_key=next((i["key"] for i in p.get("items", [])[:1] if i["kind"] == "pause"), None),
+                    handover=p["text"] if p.get("kind") == "handover" else None)
         pa = c.get("pending_action") if isinstance(c.get("pending_action"), dict) else {}
         item["asked"], item["note"] = colleagues.asked(con, c, DATA_ROOT), pa.get("escalation") or pa.get("reason")
         e = con.execute("select * from escalation where escalation_id=?", (pa.get("escalation_id"),)).fetchone() if pa.get("escalation_id") else None
@@ -908,7 +991,7 @@ def plant():
                                        [(o, x["part_id"]) for o, _ in pairs for x in open_cases if x["order_number"] == o])})
     return {
         "today": t,
-        "plant": {"name": site.get("name"), "city": site.get("city"), "lat": _float(site["lat"]), "lon": _float(site["lon"]),
+        "plant": {"name": site.get("name"), "city": site.get("city"), "country": site.get("country"), "lat": _float(site["lat"]), "lon": _float(site["lon"]),
                   "src": {"file": site["_file"], "row": site["_row"]}} if site else None,
         "suppliers": out_sup,
         "shipments": out_ship,

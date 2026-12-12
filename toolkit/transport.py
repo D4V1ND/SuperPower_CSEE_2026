@@ -141,7 +141,7 @@ class SmtpImapTransport:
         s = _aware(since)
         # ponytail: IMAP SINCE is day-granular, so the same day is re-read every poll; callers dedupe by message_id.
         try:
-            with imaplib.IMAP4_SSL(e.get("IMAP_HOST") or e["SMTP_HOST"]) as imap:
+            with imaplib.IMAP4_SSL(e.get("IMAP_HOST") or e["SMTP_HOST"], timeout=30) as imap:
                 imap.login(e.get("IMAP_USER") or e["SMTP_USER"], e.get("IMAP_PASSWORD") or e.get("SMTP_PASSWORD", ""))
                 imap.select(e.get("IMAP_FOLDER", "INBOX"), readonly=True)
                 _, ids = imap.search(None, f'(SINCE "{s:%d-%b-%Y}")')

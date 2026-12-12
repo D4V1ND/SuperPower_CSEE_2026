@@ -6,7 +6,9 @@
   <title>Super Power</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Quicksand:wght@400..700&family=Ancizar+Sans:wght@500..700&family=JetBrains+Mono:wght@400;500&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Quicksand:wght@400..700&family=JetBrains+Mono:wght@400;500&display=swap">
+  <!-- the title and headings wait for their font instead of swapping: a swap changed the title's width as the page opened -->
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Ancizar+Sans:wght@500..700&display=block">
   <link rel="stylesheet" href="style.css">
   <script type="importmap">
     { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
@@ -21,7 +23,7 @@
       <div class="brand"><button id="home" class="home" type="button" aria-label="Super Power: back to the globe">Super Power<span id="customer" class="customer" hidden></span></button></div>
     </div>
     <div class="top-c"><div id="globe-head" class="globe-head"></div></div>
-    <div class="top-r"><button id="needs-pill" class="needs-pill" hidden></button><div id="ticker" class="ticker" title="Latest agent activity"></div><button id="run" class="btn primary">Run cycle</button></div>
+    <div class="top-r"><button id="needs-pill" class="needs-pill" hidden></button><div id="ticker" class="ticker" title="Latest agent activity"></div><button id="run" class="btn primary" title="Pull the latest files from the portal, rebuild the data and open new cases">Sync</button></div>
   </header>
 
   <main>
@@ -55,10 +57,6 @@
             <p id="needs-sub" class="dash-sub"></p>
             <div id="needs" class="needs"></div>
           </div>
-          <div class="ov-feed">
-            <div class="agent-head"><h2>What the agent did</h2><span id="agent-state" class="muted"></span></div>
-            <ol id="feed" class="feed" aria-live="polite"></ol>
-          </div>
         </div>
 
         <div id="places" class="pane" hidden>
@@ -67,7 +65,7 @@
           </label>
           <div class="places-grid">
             <div id="places-list" class="places"></div>
-            <div><div class="group-head">Parts by Run-out Day</div>
+            <div class="parts-card"><div class="group-head">Parts by Run-out Day</div>
               <div class="rail-sub">Days until each Part's Stock and arrivals stop covering production. The badge counts open cases.</div>
               <div id="stock"></div></div>
           </div>

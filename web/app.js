@@ -127,8 +127,19 @@ function announceNewCases(list) {   // a case that was not there on the last loo
   }
   seenCases = new Set(list.map((c) => c.case_id));
 }
+// Run agent only where the agent can work: not on a closed case, not while a person has to act, not while it is already running
+const runWhy = (c) => c.state === "closed" ? "This case is closed." : c.state === "awaiting_human" ? "Waiting for a person: decide or answer first." : c.running ? "The agent is running on this case." : "";
+function syncRunning(list) {   // Run agent is not pressable while the agent already works on the open case, whoever started it
+  const c = ui.selected && list.find((x) => x.case_id === ui.selected);
+  const b = document.querySelector('#detail [data-act="run"]');
+  if (!c || !b || b.dataset.busy) return;
+  const why = runWhy(c);
+  b.disabled = !!why;
+  if (why) b.parentElement.dataset.tip = why; else delete b.parentElement.dataset.tip;
+  b.textContent = c.running ? "Running…" : "Run agent";
+}
 async function loadCases() {
-  try { ui.cases = await api("/api/cases"); ui.error = null; announceNewCases(ui.cases); } catch (e) { ui.error = e.message; }
+  try { ui.cases = await api("/api/cases"); ui.error = null; announceNewCases(ui.cases); syncRunning(ui.cases); } catch (e) { ui.error = e.message; }
   renderAttention();
   renderBoard();
 }
@@ -169,7 +180,7 @@ function renderBoard() {
     box.innerHTML = `<div class="state-msg">${ui.cases.length
       ? `<b>Nothing here</b><span>${ui.supplier ? `No ${esc(VIEWS[ui.view].title.toLowerCase())} for ${esc(ui.supplier.name)}.` : "No case matches this view."}</span>`
       : `<b>No cases yet</b>${ui.meta.hints.length ? ui.meta.hints.map((h) => `<span>${hintHtml(h)}</span>`).join("")
-        : `<span>Run a cycle: the Supplier Chaser opens a case for every Order Line that needs chasing.</span><button class="btn primary" data-run>Run cycle</button>`}`}</div>`;
+        : `<span>Sync: the Supplier Chaser reads the latest data and opens a case for every Order Line that needs chasing.</span><button class="btn primary" data-run>Sync</button>`}`}</div>`;
     return;
   }
   const rank = new Map(ui.cases.filter(open).map((c, i) => [c.case_id, i + 1]));
@@ -226,7 +237,7 @@ document.addEventListener("keydown", (e) => {
   else if (listing && e.key === "Enter" && ui.cursor && !e.target.closest("button, a")) { e.preventDefault(); openCase(ui.cursor); }
   else if (e.key === "Escape" && !e.defaultPrevented) {   // plant.js takes Esc first when a location is zoomed in
     if (ui.supplier && listing) { ui.supplier = null; renderBoard(); }
-    else if (dashOpen() && ui.tab === "detail") showTab(ui.backTo || "cases");
+    else if (dashOpen() && ui.tab === "detail") showTab(ui.backTo || "cases");   // out of a case first, then out of the dashboard
     else if (dashOpen()) setDash(false);
   }
 });
@@ -260,15 +271,48 @@ function ask(c, s) {
   }[c.trigger_type] || "";
 }
 
-function traceLine(e) {
-  if (e.kind === "say") return { k: "Agent said", d: esc(e.note) };
-  const bits = [];
-  if (e.state_before !== e.state_after && e.state_after) bits.push(`${esc(STATE[e.state_before] || e.state_before || "new")} → ${esc(STATE[e.state_after] || e.state_after)}`);
-  if (e.decision && !["transition", "allowed"].includes(e.decision)) bits.push(esc(label(e.decision)));
-  if (e.note) bits.push(`“${esc(e.note)}”`);
-  if (e.error) bits.push(`<span class="err">${esc(e.error)}</span>`);
-  bits.push(`<span class="who">${esc(e.actor)}</span>`);
-  return { k: sentence(e.tool || "event"), d: bits.join(" · ") };
+// the trace a person reads: plain words, one row per action, lookups grouped, the gate's routine pre-checks left out
+const TOOL_WORDS = { case_open: "Opened the case", case_append_inbound: "Reply received", send_email: "Sent email", reply_email: "Replied",
+  send_rfq: "Asked for a quote", schedule_followup: "Scheduled a follow-up", cancel_followup: "Cancelled the follow-up",
+  audit_note: "Note", review: "Review", escalate_to_human: "Handed to a person", case_update: "Updated the case",
+  runner: "Runner", auto_run: "Auto-run", colleague_answer: "Colleague answered", ask_colleague: "Asked a colleague",
+  decide: "Decision", draft_email: "Drafted email", followup_tick: "Follow-up due" };
+const LOOKUP = /^(get_|list_|check_|compute_|evaluate_|find_)|^case_get$|^audit_log_read$|^get_case_history$/;
+function whoSaid(actor = "") {
+  if (actor.startsWith("agent:")) return `Agent · ${sentence(actor.slice(6).split("+").map(label).join(" + "))}`;
+  if (actor.startsWith("human:")) return actor === "human:buyer" ? "You" : actor.slice(6);
+  return { mail_poller: "Inbox", review: "Review", scheduler: "Scheduler" }[actor] || (actor.split(":")[0] === "system" ? "System" : sentence(actor));
+}
+function noteText(n) {
+  if (!n) return "";
+  if (/^inbound </.test(n)) return "";                    // a raw Message-ID says nothing to a person
+  return n.length > 220 ? n.slice(0, 217) + "…" : n;
+}
+function traceRows(trace) {
+  const rows = [];
+  for (const e of trace) {
+    if (e.kind === "say") { rows.push({ ts: e.ts, k: "Agent said", d: [esc(e.note)], who: whoSaid(e.actor), cls: "tr-say" }); continue; }
+    if (/^allowed:/.test(e.decision || "") && !e.error) continue;   // the gate's pre-check; the call itself follows
+    const tool = e.tool || "event", last = rows[rows.length - 1];
+    const near = last && Math.abs(Date.parse(e.ts) - Date.parse(last.ts)) < 15000 && last.actor === e.actor;
+    if (LOOKUP.test(tool) && !e.error) {
+      const what = label(tool.replace(/^(get_|list_|check_|compute_|evaluate_|find_)/, "").replace(/^case_get$/, "case"));
+      if (near && last.lookup) { if (!last.what.includes(what)) last.what.push(what); continue; }
+      rows.push({ ts: e.ts, actor: e.actor, lookup: true, what: [what], who: whoSaid(e.actor) }); continue;
+    }
+    const bits = [];
+    if (e.state_before !== e.state_after && e.state_after) bits.push(`${esc(STATE[e.state_before] || e.state_before || "new")} → <b>${esc(STATE[e.state_after] || e.state_after)}</b>`);
+    if (e.decision && !["transition", "allowed", "error"].includes(e.decision)) bits.push(esc(e.decision.length > 40 ? e.decision : label(e.decision)));
+    const n = noteText(e.note); if (n) bits.push(`“${esc(n)}”`);
+    if (e.error) bits.push(`<span class="err">${esc(label(e.error))}</span>`);
+    if (near && last.tool === tool && !last.err && !e.error) {   // the same action logged twice: keep one row with what is new
+      for (const b of bits) if (!last.d.includes(b)) last.d.push(b);
+      continue;
+    }
+    rows.push({ ts: e.ts, actor: e.actor, tool, k: TOOL_WORDS[tool] || sentence(label(tool)), d: bits, who: whoSaid(e.actor),
+      err: !!e.error, cls: `${e.actor?.startsWith("human") ? "tr-human" : ""} ${e.error ? "tr-err" : ""}` });
+  }
+  return rows.map((r) => r.lookup ? { ...r, k: "Looked up", d: [esc(r.what.join(", "))], cls: "tr-look" } : r);
 }
 
 function detailSkeleton() {
@@ -303,14 +347,14 @@ function renderDetail(d) {
 
   $("#detail").innerHTML = `<div class="detail ${ui.fresh ? "enter" : ""}">
     <header class="d-head">
-      <button class="icon-btn small back-btn" data-back aria-label="Back" title="Back"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13 8H3M7.5 3.5L3 8l4.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button type="button" class="back-link" data-back aria-label="Back to where this case was opened from"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M8.5 3L4.5 7l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>${ui.backTo === "overview" ? "Your tasks" : ui.backTo === "places" ? "Locations" : ui.backTo === "money" ? "Money" : ui.backTo === "data" ? "Data" : "All cases"}</button>
       <div class="crumbs">${c.order_number ? `Order ${esc(c.order_number)}${c.line_number ? `/${esc(c.line_number)}` : ""} · ` : ""}${rank ? `Chase Priority #${rank} · ` : ""}${esc(c.case_id)} · ${esc(label(c.bundle))}</div>
       <h2>${esc(s?.name || c.supplier_id)}<span class="sep">/</span><span class="part">${esc(c.part_name || c.part_id || "")}</span></h2>
       <div class="meta">${triggerChip(c)}${stateTag(c)}${tries(c.followup_attempts)}
         ${c.next_check_at ? `<span class="muted">next check ${fmtTime(c.next_check_at)}</span>` : ""}
         ${c.need_date ? `<span class="muted">needed by ${fmtDate(c.need_date)}</span>` : ""}</div>
       <div class="controls">
-        <button class="btn primary" data-act="run" ${closed ? "disabled" : ""}>Run agent</button>
+        <span class="tipwrap" ${runWhy(c) ? `data-tip="${esc(runWhy(c))}"` : ""}><button class="btn primary" data-act="run" ${runWhy(c) ? "disabled" : ""}>${c.running ? "Running…" : "Run agent"}</button></span>
         <button class="btn" data-act="takeover" ${closed || c.state === "awaiting_human" ? "disabled" : ""}>Take over</button>
         <button class="btn ghost" data-act="close" ${closed ? "disabled" : ""}>Close case</button>
         <label class="auto" title="On: the agent runs this case by itself whenever it has something to do (new case or a Supplier reply). It still stops for your approval or decision.">
@@ -379,10 +423,9 @@ function renderDetail(d) {
     ${candidates.length ? section("Other Suppliers", candidates.length, `<table class="ev"><tbody>${candidates.map((x) => `<tr>
       <td class="k">${esc(x.supplier_id)}</td><td class="v">${esc(label(x.status))}</td><td>${x.offer ? esc(JSON.stringify(x.offer)) : ""}</td></tr>`).join("")}</tbody></table>`) : ""}
 
-    ${section("Agent trace", trace.length, trace.length ? `<ol class="trace">${trace.map((e) => {
-      const t = traceLine(e);
-      return `<li class="tr-${esc(e.kind)} ${e.actor?.startsWith("human") ? "tr-human" : ""} ${e.error ? "tr-err" : ""}"><span class="t">${fmtTime(e.ts)}</span><span class="k">${esc(t.k)}</span><span class="d">${t.d}</span></li>`;
-    }).join("")}</ol>` : empty("The agent has not worked on this case yet."))}
+    ${(() => { const rows = traceRows(trace); return section("Agent trace", rows.length, rows.length ? `<ol class="trace">${rows.map((r) =>
+      `<li class="${r.cls || ""}"><span class="t">${fmtTime(r.ts)}</span><span class="k">${esc(r.k)}</span><span class="d">${r.d.join(" · ")}${r.d.length ? " · " : ""}<span class="who">${esc(r.who)}</span></span></li>`).join("")}</ol>`
+      : empty("The agent has not worked on this case yet.")); })()}
   </div>`;
   ui.justSent = ui.fresh = false;
 }
@@ -426,11 +469,12 @@ $("#detail").addEventListener("click", async (e) => {
 });
 
 async function busy(btn, fn) {
-  btn.disabled = true;
+  btn.disabled = true; btn.dataset.busy = "1";
   const t = btn.textContent;
-  if (btn.dataset.act === "run" || btn.id === "run") btn.textContent = "Running…";
+  if (btn.id === "run") btn.textContent = "Syncing…";
+  else if (btn.dataset.act === "run") btn.textContent = "Running…";
   if (btn.dataset.act === "approve") btn.textContent = "Sending…";
-  try { await fn(); return true; } catch (e) { toast(e.message, true); return false; } finally { btn.disabled = false; btn.textContent = t; }
+  try { await fn(); return true; } catch (e) { toast(e.message, true); return false; } finally { delete btn.dataset.busy; btn.disabled = false; btn.textContent = t; }
 }
 
 // ---- data view: the Customer's data health check --------------------------
@@ -574,20 +618,44 @@ async function loadMoney() {
 }
 
 // ---- top bar -------------------------------------------------------------
+// the top-right ticker rolls through the latest automated tasks, one line at a time
+const tick = { items: [], i: 0, timer: null, paused: false };
+const tickKey = (e) => `${e.ts}|${e.tool}|${e.case_id}`;
+function tickHtml(e, n, total) {
+  const what = TOOL_WORDS[e.tool] || sentence(label(e.tool || e.decision || "event"));
+  return `<span class="k">${esc(what)}</span>${e.case_id ? `<span class="cid">${esc(e.case_id)}</span>` : ""}` +
+    `<span class="muted">${esc(whoSaid(e.actor))} · ${ago(e.ts)}</span>${total > 1 ? `<span class="n">${n}/${total}</span>` : ""}`;
+}
+function showTick(i, animate) {
+  const stage = $("#ticker .stage");
+  if (!stage || !tick.items.length) return;
+  tick.i = (i + tick.items.length) % tick.items.length;
+  const e = tick.items[tick.i], line = document.createElement("span");
+  line.className = "line"; line.dataset.case = e.case_id || ""; line.innerHTML = tickHtml(e, tick.i + 1, tick.items.length);
+  const old = [...stage.children];
+  stage.appendChild(line);
+  if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) { old.forEach((o) => o.remove()); return; }
+  line.classList.add("in");
+  old.forEach((o) => { o.classList.add("out"); o.addEventListener("animationend", () => o.remove(), { once: true }); });
+}
 async function loadEvents() {
-  const ev = await api("/api/events?limit=12");
-  const e = ev[0];
-  $("#ticker").innerHTML = e ? `<i class="pulse"></i><span class="k">${esc(sentence(e.tool || e.decision))}</span>
-    ${e.case_id ? `<span>${esc(e.case_id)}</span>` : ""}<span class="muted">${esc(String(e.actor).split(":")[0])} · ${ago(e.ts)}</span>`
-    : `<span class="muted">No agent activity yet</span>`;
-  $("#ticker").title = ev.map((x) => `${fmtTime(x.ts)}  ${label(x.tool)} ${x.case_id || ""} (${x.actor})`).join("\n");
+  const ev = await api("/api/events?limit=20");
+  const items = ev.filter((e) => !/^allowed:/.test(e.decision || "") && !LOOKUP.test(e.tool || "")).slice(0, 8);
+  const t = $("#ticker");
+  t.title = items.map((x) => `${fmtTime(x.ts)}  ${TOOL_WORDS[x.tool] || label(x.tool)}  ${x.case_id || ""}  (${whoSaid(x.actor)})`).join("\n");
+  if (!items.length) { clearInterval(tick.timer); tick.timer = null; t.classList.remove("live"); t.innerHTML = `<span class="muted">No agent activity yet</span>`; return; }
+  const same = items.length === tick.items.length && items.every((e, k) => tickKey(e) === tickKey(tick.items[k]));
+  const fresh = tick.items.length && tickKey(items[0]) !== tickKey(tick.items[0]);
+  tick.items = items;
+  if (!t.querySelector(".stage")) { t.classList.add("live"); t.innerHTML = `<span class="stage"></span>`; showTick(0, false); }
+  else if (fresh) showTick(0, true);                       // something new happened: show it now
+  else if (!same) showTick(tick.i, false);                 // times moved on: refresh the line in place
+  if (!tick.timer) tick.timer = setInterval(() => { if (!tick.paused && !document.hidden) showTick(tick.i + 1, true); }, 3600);
 }
 
 $("#run").addEventListener("click", (e) => busy(e.target, async () => {
-  const r = await api("/api/run", { method: "POST" });
-  const runs = r.runs || [], held = runs.filter((x) => x.state === "awaiting_human").length;
-  notify({ title: "Cycle finished", tone: held ? "accent" : "ok",
-    body: `${runs.length} ${runs.length === 1 ? "case" : "cases"} run${r.opened?.length ? `, ${r.opened.length} new` : ""}${held ? `, ${held} waiting for you` : ""}.` });
+  const r = await api("/api/sync", { method: "POST" });
+  notify({ title: "Synced", tone: "ok", body: r.opened ? `${r.opened} new case${r.opened === 1 ? "" : "s"} opened from the latest data.` : "The data is up to date." });
   await refresh();
 }));
 
@@ -619,12 +687,15 @@ export function showTab(name) {
 }
 $("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab)));
 $("#dash-close").addEventListener("click", () => setDash(false));
-$("#home").addEventListener("click", async () => {   // home: back to the globe; already there, a fresh page
+$("#home").addEventListener("click", async () => {   // home: back to the globe; already there, refresh the page
   const zoomed = await plant().then((m) => m.isZoomed()).catch(() => false);
-  if (!dashOpen() && !zoomed) return location.reload();
+  if (!dashOpen() && !zoomed) return location.reload();   // on the globe: a real refresh (the header no longer animates in, so nothing jumps)
   setDash(false); plant().then((m) => m.home()).catch(() => {});
 });
 $("#needs-pill").addEventListener("click", () => showTab("overview"));
+$("#ticker").addEventListener("mouseenter", () => (tick.paused = true));
+$("#ticker").addEventListener("mouseleave", () => (tick.paused = false));
+$("#ticker").addEventListener("click", (e) => { const id = e.target.closest(".line")?.dataset.case; if (id) openCase(id); });
 document.querySelectorAll(".view").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
 // ---- inbox: what the agent needs from the person, and what it did --------
@@ -634,7 +705,12 @@ const KIND = {
   decision: { title: "Your decision is needed", tone: "high" },
   question: { title: "Your answer is needed", tone: "warn" },
   escalation: { title: "Your decision is needed", tone: "high" },
+  handover: { title: "Handed to you", tone: "high" },
 };
+// One question form; options come as native suggestions on the answer field.
+const qForm = (q) => `<form class="question" data-qid="${esc(q.qid)}"><label>${esc(q.text)}</label>
+      <div class="qrow"><input name="answer" placeholder="Your answer" autocomplete="off" ${(q.options || []).length ? `list="o-${esc(q.qid)}"` : ""}><button class="btn primary">Send answer</button></div>
+      ${(q.options || []).length ? `<datalist id="o-${esc(q.qid)}">${q.options.map((o) => `<option value="${esc(o)}">`).join("")}</datalist>` : ""}</form>`;
 let seenNeeds = null;
 async function loadInbox() {
   try { inbox = await api("/api/inbox"); } catch { return; }
@@ -653,7 +729,7 @@ const clamp = (t, n = 420) => { t = String(t ?? "").trim(); return t.length > n 
 
 function needCard(n) {
   const kind = n.kind === "approval" && !n.draft ? "decision" : n.kind;
-  const k = KIND[kind] || KIND.escalation, e = n.escalation;
+  const k = KIND[n.handover ? "handover" : kind] || KIND.escalation, e = n.escalation;
   const d = daysTo(n.run_out_day);
   const facts = [orderRef(n), n.line_stopper ? `<span class="risk-high">Line Stopper</span>` : "",
     n.run_out_day ? `Run-out ${fmtDate(n.run_out_day)}${d != null ? ` (${d} d)` : ""}` : ""].filter(Boolean).join(" · ");
@@ -662,32 +738,27 @@ function needCard(n) {
     body = `<div class="draft"><b>${esc(n.draft.subject || "(no subject)")}</b><p>${esc(clamp(splitBody(n.draft.body).english || splitBody(n.draft.body).native))}</p></div>`;
     foot = `<button class="btn primary" data-do="approve">Approve and send</button>`;
   } else if (kind === "question" && (n.questions || []).length) {
-    body = (n.questions || []).map((q) => `<form class="question" data-qid="${esc(q.qid)}"><label>${esc(q.text)}</label>
-      <div class="qrow"><input name="answer" placeholder="Your answer" autocomplete="off"><button class="btn primary">Send answer</button></div></form>`).join("")
-      || `<p class="dnote">The agent is waiting on you. Open the case to see why.</p>`;
+    body = (n.questions || []).map(qForm).join("");
   } else if (!e) {
-    body = `<p class="dnote">${esc(n.note || "The agent is waiting on you. Open the case to see why.")}</p>`;
+    body = `<p class="dnote">${esc(n.note || "The agent is waiting on you. Open the case to see why.")}</p>`
+      + (n.pause_key ? qForm({ qid: n.pause_key, text: "Tell the agent what to do next (or reply 2 to close)" }) : "");
   } else {
     body = `${e?.brief ? `<p class="brief">${esc(clamp(e.brief, 520))}</p>` : ""}
       ${(e?.options || []).map((o) => `<button class="opt ${o.key === e.recommended ? "rec" : ""}" data-do="decide" data-opt="${esc(o.key)}"><b>${esc(o.label)}</b>${o.key === e.recommended ? `<span class="tagr">Agent recommends</span>` : ""}<span>${esc(o.consequence)}</span></button>`).join("")}
+      <form class="own" data-own><label for="own-${esc(n.case_id)}">Or tell the agent what to do instead</label>
+        <textarea id="own-${esc(n.case_id)}" name="answer" rows="3" placeholder="Write your own option" maxlength="1500"></textarea>
+        <button class="btn primary">Send</button></form>
       ${!n.asked && e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
   }
+  if (kind !== "question" && (n.questions || []).length) body += n.questions.map(qForm).join("");   // everything open, on one card
+  if (n.handover) body = `<p class="dnote" style="white-space:pre-line">${esc(n.handover)}</p>` + body;
+  else if (n.round && n.round <= n.cap) body += `<div class="muted owner">Question ${n.round} of ${n.cap} to people${n.default ? ` · with no reply by ${esc(n.default.due)}: ${esc(n.default.label)}` : ""}</div>`;
   if (n.asked) body += `<div class="muted owner">Emailed to ${esc(n.asked)}: their reply acts on it, or act here</div>`;
   return `<article class="need ${k.tone}" data-case="${esc(n.case_id)}">
     <header><span class="kind">${k.title}</span><span class="when">${n.since ? ago(n.since) : ""}</span></header>
     <h3>${esc(n.supplier_name || n.supplier_id)}<span class="sep">/</span><span class="part">${esc(n.part_name || "")}</span></h3>
     ${facts ? `<div class="nfacts">${facts}</div>` : ""}${body}
     <footer>${foot}<button class="btn ghost" data-do="open">Open case</button></footer></article>`;
-}
-
-function updateLine(u) {
-  const who = String(u.actor || "").startsWith("agent") ? "Agent" : String(u.actor || "").split(":")[0] === "system" ? "System" : "You";
-  const what = [u.supplier_name, u.part_name].filter(Boolean).join(" / ");
-  if (u.kind === "say") return `<li class="say" ${u.case_id ? `data-case="${esc(u.case_id)}"` : ""}><time>${ago(u.ts)}</time><div><b>Agent</b>${what ? `<small>${esc(what)}</small>` : ""}<p>${esc(clamp(u.text, 220))}</p></div></li>`;
-  const act = sentence(u.tool || u.decision || "update");
-  const to = u.state_after ? ` → ${esc(STATE[u.state_after] || label(u.state_after))}` : "";
-  return `<li class="act ${u.error ? "bad" : ""}" ${u.case_id ? `data-case="${esc(u.case_id)}"` : ""}><time>${ago(u.ts)}</time>
-    <div><b>${esc(act)}</b><small>${esc(who)}${what ? ` · ${esc(what)}` : u.case_id ? ` · ${esc(u.case_id)}` : ""}${to}</small>${u.error ? `<p class="err">${esc(u.error)}</p>` : ""}</div></li>`;
 }
 
 function renderInbox() {
@@ -701,9 +772,6 @@ function renderInbox() {
   const pill = $("#needs-pill");
   pill.hidden = !n;
   pill.textContent = `${n} need${n === 1 ? "s" : ""} you`;
-  $("#feed").innerHTML = inbox.updates.length ? inbox.updates.map(updateLine).join("")
-    : `<li class="empty-feed">No agent activity yet. Run a cycle to start.</li>`;
-  $("#agent-state").textContent = inbox.updates[0] ? `Last action ${ago(inbox.updates[0].ts)}` : "Idle";
 }
 
 $("#needs").addEventListener("click", async (e) => {
@@ -720,6 +788,16 @@ $("#needs").addEventListener("click", async (e) => {
   if (ok) await refresh();
 });
 $("#needs").addEventListener("submit", async (e) => {
+  const own = e.target.closest("form.own");
+  if (own) {
+    e.preventDefault();
+    const answer = own.answer.value.trim();
+    if (!answer) return own.answer.focus();
+    const id = own.closest(".need").dataset.case;
+    const done = await busy(own.querySelector("button"), () => api(`/api/cases/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ answer }) }));
+    if (done) { notify({ title: "Your instruction is saved", body: `${caseName(id)}: back to the agent. Run it to act on it.`, caseId: id }); await refresh(); }
+    return;
+  }
   const f = e.target.closest("form.question");
   if (!f) return;
   e.preventDefault();
@@ -730,7 +808,6 @@ $("#needs").addEventListener("submit", async (e) => {
     { method: "POST", body: JSON.stringify({ answer }) }));
   if (ok) { notify({ title: "Answer saved", body: `${caseName(id)}: run the agent to act on it.`, caseId: id }); await refresh(); }
 });
-$("#feed").addEventListener("click", (e) => { const li = e.target.closest("[data-case]"); if (li) openCase(li.dataset.case); });
 
 const plant = () => import("./plant.js");
 
@@ -743,4 +820,5 @@ api("/api/meta").then((m) => {
   ui.meta = m;
   if (m.customer) { $("#customer").textContent = sentence(m.customer); $("#customer").hidden = false; }
 }).catch(() => {}).then(refresh);
-setInterval(() => { loadEvents().catch(() => {}); loadInbox(); api("/api/cases").then(announceNewCases).catch(() => {}); }, 8000);
+setInterval(() => { loadEvents().catch(() => {}); loadInbox(); }, 8000);
+setInterval(() => { api("/api/cases").then((l) => { announceNewCases(l); ui.cases = l; syncRunning(l); }).catch(() => {}); }, 3000);

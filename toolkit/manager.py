@@ -287,6 +287,8 @@ class ToolManager:
         if t.side_effect != "read":
             self._audit(case_id, actor, b.name, tool, "allowed:attempt", args, None, side_effect=t.side_effect, key=key)
         out = t.call(ctx, args)
+        if g.approval and out.get("ok"):   # the approved email went out: the approval is spent
+            P.use_approval(self.case_db, g.approval, (out.get("result") or {}).get("message_id"))
         if key and out.get("ok"):
             P.store_idempotent(self.case_db, key, tool, out.get("result"), self.clock().isoformat())
         self._audit(case_id, actor, b.name, tool, "allowed" if out.get("ok") else "error", args, out,
