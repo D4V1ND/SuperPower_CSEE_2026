@@ -43,8 +43,7 @@ button { font: inherit; color: inherit; }
 .cases, .pane, .dossier { scrollbar-width: thin; scrollbar-color: rgba(120,100,60,.2) transparent; }
 
 .brand { display: flex; align-items: baseline; gap: 10px; white-space: nowrap; color: var(--brand); font-size: 22px; font-weight: 700; letter-spacing: -.01em; }
-.brand .home { padding: 0; border: 0; background: none; font: inherit; letter-spacing: inherit; color: inherit; cursor: pointer; }
-.home:hover { color: var(--accent); }
+.brand .home { display: flex; align-items: baseline; gap: 10px; padding: 0; border: 0; background: none; font: inherit; letter-spacing: inherit; color: inherit; cursor: pointer; }
 .customer { order: 2; }
 .customer { padding-left: 10px; border-left: 1px solid var(--line-2); color: var(--faint); font-family: var(--sans); font-size: 17px; font-weight: 500; letter-spacing: -.01em; }
 .ticker { justify-self: end; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 8px 0 8px 8px; overflow: hidden;

@@ -371,6 +371,7 @@ export function enterDash() {
 }
 export function leaveDash() { g?.kick?.(-4); }
 export function home() { if (focusKey) unfocus(); }
+export const isZoomed = () => !!focusKey || !!g?.isZoomed?.();
 document.getElementById("place-search").addEventListener("input", () => renderPlaces());
 
 // ---- draw -----------------------------------------------------------------------------------

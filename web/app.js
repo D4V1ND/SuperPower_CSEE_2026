@@ -430,7 +430,11 @@ export function showTab(name) {
 }
 $("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab === "detail" && !ui.selected ? "overview" : ui.tab)));
 $("#dash-close").addEventListener("click", () => setDash(false));
-$("#home").addEventListener("click", () => { setDash(false); plant().then((m) => m.home()).catch(() => {}); });
+$("#home").addEventListener("click", async () => {   // home: back to the globe; already there, a fresh page
+  const zoomed = await plant().then((m) => m.isZoomed()).catch(() => false);
+  if (!dashOpen() && !zoomed) return location.reload();
+  setDash(false); plant().then((m) => m.home()).catch(() => {});
+});
 $("#needs-pill").addEventListener("click", () => showTab("overview"));
 document.querySelectorAll(".view").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
