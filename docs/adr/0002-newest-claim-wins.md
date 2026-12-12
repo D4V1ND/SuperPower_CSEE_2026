@@ -1,11 +1,11 @@
 # When sources disagree, the newest Claim wins
 
-A Customer's sources disagree about the same fact (Acme, 11 Dec 2026: the ERP and the weekly plan say the rotor container NHSU4471921 is at the port with a truck slot on 12 Dec; the hand-kept logistics tracker still says "in transit"). We decided the newest Claim wins: its own timestamp if the row has one, otherwise the time its Source File last changed, which our sync history records for every Customer. On a tie we take the more cautious Claim (later date, smaller quantity). Every Conflict stays visible with all its Claims, and a Conflict on a Line Stopper is something to clarify.
+A Customer's sources disagree about the same fact (for example, the ERP and a weekly plan say a container is at the port with a truck slot tomorrow, while a hand-kept logistics tracker still says "in transit"). We decided the newest Claim wins: its own timestamp if the row has one, otherwise the time its Source File last changed, which our sync history records for every Customer. On a tie we take the more cautious Claim (later date, smaller quantity). Every Conflict stays visible with all its Claims, and a Conflict on a Line Stopper is something to clarify.
 
 ## Considered Options
 
 - **The ERP (system of record) always wins**, or another fixed ranking set per Customer at onboarding: predictable, but manual for every Customer and blind when the "best" source goes stale.
-- **Always the most cautious Claim**: never too optimistic, but it raised a false Line Stopper for rotors already at the port, and false alarms teach users to ignore the Radar.
+- **Always the most cautious Claim**: never too optimistic, but it raised a false Line Stopper for parts already at the port, and false alarms teach users to ignore the Radar.
 
 ## Update, 12 Dec 2026: how "newest" is measured
 
