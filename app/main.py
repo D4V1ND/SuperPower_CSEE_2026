@@ -11,6 +11,8 @@ import json
 import os
 import re
 import sqlite3
+import threading
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -19,12 +21,15 @@ from typing import Optional
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import backend
 
 from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
 
 ROOT = Path(__file__).resolve().parent.parent
-CLAIMS_DB = Path(os.environ.get("CLAIMS_DB", ROOT / "data" / "claims.sqlite"))
+CLAIMS_DB = Path(os.environ.get("CLAIMS_DB", ROOT / "data" / "served.sqlite"))
 CASE_DB = Path(os.environ.get("CASE_DB", ROOT / "data" / "cases.sqlite"))
 SESSION_LOG = Path(os.environ.get("SESSION_LOG", ROOT / "logs" / "sessions.jsonl"))
 DATA_ROOT = Path(os.environ["DATA_ROOT"]) if os.environ.get("DATA_ROOT") else \
@@ -32,11 +37,46 @@ DATA_ROOT = Path(os.environ["DATA_ROOT"]) if os.environ.get("DATA_ROOT") else \
 CLAIM_TABLES = ("part", "supplier", "agreed_terms", "order_line", "goods_receipt", "shipment", "stock",
                 "production_plan", "bom")
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Serve the data pipeline's last run at once, then rebuild it every few minutes (0 = never)."""
+    minutes = float(os.environ.get("PIPELINE_REFRESH_MINUTES", "5"))
+    if (backend.DATA / "claims.sqlite").exists():
+        backend.publish()
+    if minutes > 0:
+        threading.Thread(target=backend.refresh_every, args=(minutes,), daemon=True).start()
+    yield
+
+
+app = FastAPI(title="SuperPower", lifespan=lifespan)
+
+# Data pipeline (pipeline.py, radar.py via backend.py): read from data/served.sqlite.
+app.get("/api/radar")(backend.run_out_days)
+app.get("/api/chase")(backend.chase_list)
+app.get("/api/conflicts")(backend.conflicts)
+app.get("/api/needs-a-look")(backend.needs_a_look)
+app.get("/api/data-sources")(backend.data_sources)
+
+
+class Answer(BaseModel):
+    id: str
+    answer: str
+
+
+@app.post("/api/answers")
+def answer(a: Answer):
+    """A person's answer to an open question from /api/needs-a-look; a new pipeline run starts at once."""
+    try:
+        backend.answer_question(a.id, a.answer)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    return {"saved": True}
+
 HINT_CLAIMS = "No Claims yet. Run `python sync.py`, then `python pipeline.py`, then `python radar.py`."
 HINT_RADAR = "No Run-out Days yet. Run `python radar.py`."
 HINT_STATE = "No resolved order or shipment state yet. Run `python radar.py`."
 
-app = FastAPI(title="Keep the Line Running")
 
 
 @app.exception_handler(ImportError)
@@ -320,7 +360,7 @@ def close(case_id: str, body: dict = Body(default={})):
 
 
 @app.post("/api/cases/{case_id}/questions/{qid}")
-def answer(case_id: str, qid: str, body: dict = Body(...)):
+def answer_case_question(case_id: str, qid: str, body: dict = Body(...)):
     if not str(body.get("answer", "")).strip():
         raise HTTPException(422, "answer is empty")
     con = cases_db()

@@ -474,10 +474,25 @@ def allowed(q, header):
     return ENUMS.get((q.object, q.field), []) if q.raw is not None else [h for h in header or [] if h]
 
 
+def key_of(q):
+    """Where a person's answer is filed in a Recipe: 'object.field', or 'object.field=raw' for one enum value."""
+    return f"{q.object}.{q.field}" + (f"={q.raw}" if q.raw else "")
+
+
+def for_person(q, header):
+    """The question as a person gets it: only answers that keep the Recipe working, plus NONE."""
+    ok = allowed(q, header)
+    options = [o for o in q.options if o in ok]
+    if options:
+        return q.model_copy(update={"options": options + [NONE]})
+    asked = f"What does {q.raw!r} mean here?" if q.raw is not None else f"Which column holds {q.object}.{q.field}?"
+    return q.model_copy(update={"options": ok + [NONE], "question": f"{asked} (the AI asked: {q.question})"})  # its options were not ours (yes/no)
+
+
 def settle(recipe, questions, answers, header=None):
     """Apply a person's answers; leave out whatever is still unanswered (or answered with something not allowed)."""
     for q in questions:
-        key = f"{q.object}.{q.field}" + (f"={q.raw}" if q.raw else "")
+        key = key_of(q)
         a = answers.get(key)
         if a == NONE:  # a person decided: no meaning, no column
             a = None
@@ -619,17 +634,10 @@ def build(source=DATA / "portal", out=DATA):
             saved["proven"].append(proof) if proof else still_open.append(d)
         saved["questions"], saved["recipe"] = still_open, r.model_dump()
         for q in map(lambda d: Question(**d), saved["questions"]):
-            key = f"{q.object}.{q.field}" + (f"={q.raw}" if q.raw else "")
-            ok = allowed(q, saved["header"])
-            if saved["answers"].get(key) not in (None, NONE, *ok):
+            key = key_of(q)
+            if saved["answers"].get(key) not in (None, NONE, *allowed(q, saved["header"])):
                 print(f"  ! {saved['example_source']}: saved answer {saved['answers'].pop(key)!r} to {key} is not allowed; asked again")
-            options = [o for o in q.options if o in ok]  # never offer an answer that would break the Recipe
-            if not options:  # the AI's options were not ours (yes/no): ask for the meaning itself
-                options = ok
-                q.question = (f"What does {q.raw!r} mean here?" if q.raw is not None else
-                              f"Which column holds {q.object}.{q.field}?") + f" (the AI asked: {q.question})"
-            q.options = options + [NONE]
-            if key not in saved["answers"] and (a := ask_person(q, saved["example_source"])):
+            if key not in saved["answers"] and (a := ask_person(for_person(q, saved["header"]), saved["example_source"])):
                 saved["answers"][key] = a
         open_qs = len(saved["questions"]) - len(saved["answers"])
         saved["accepted_by"] = "ai (evidence)" if not saved["questions"] else \
