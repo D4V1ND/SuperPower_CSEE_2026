@@ -311,7 +311,7 @@ document.getElementById("places-list").addEventListener("click", (e) => {
   focus(t.dataset.fly);
 });
 
-// the dashboard takes the globe into its rail: leave any zoomed-in place first and give it a spin on the way
+// the dashboard replaces the globe: leave any zoomed-in place first and give it a spin on the way out
 export function enterDash() {
   if (!g) return;
   if (focusKey) unfocus();
@@ -397,7 +397,6 @@ function draw() {
   const head = document.getElementById("globe-head");
   head.innerHTML = `<span><b>${moving}</b> on the way</span><span class="${stoppers ? "risk-high" : ""}"><b>${stoppers}</b> Line Stoppers</span>
     <span><b>${data.suppliers.length}</b> Suppliers${sups.length < data.suppliers.length ? ` <span class="muted">(${sups.length} on the map)</span>` : ""}</span>`;
-  document.getElementById("slot-cap").innerHTML = head.innerHTML;
   renderPlaces();
   renderParts({ parts, hint: data.partsHint });
   if (focusKey && byKey.has(focusKey)) focus(focusKey, false); else if (focusKey) unfocus(); else applyFocus();

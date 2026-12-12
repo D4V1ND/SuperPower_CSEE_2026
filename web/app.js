@@ -405,29 +405,18 @@ $("#run").addEventListener("click", (e) => busy(e.target, async () => {
 }));
 
 // ---- dashboard -----------------------------------------------------------
-// The globe is the home screen. The arrow at top left turns it into a dashboard: the globe spins down into the card at
-// the top right of the rail while the dashboard settles in. Same move in reverse on the way back. Locations, Cases and
-// Data are tabs; Overview is where the agent says what it needs from the person and what it has done.
-const dash = $("#dash"), slot = $("#globe-slot"), globeEl = $("#globe"), seg = $("#seg");
+// The globe is the home screen. The button at top left swaps it for a fullscreen dashboard: the globe spins and falls
+// back while the dashboard fades in, and the same move runs in reverse. Locations, Cases and Data sit in the sidebar on
+// the left; Overview is where the agent says what it needs from the person and what it has done.
+const dash = $("#dash"), seg = $("#seg");
 export const dashOpen = () => document.body.classList.contains("dashing");
-
-// the globe is one fixed layer; docking is a transform plus a clip, so it never re-renders at a new size
-function dockGlobe() {
-  if (!dashOpen()) { globeEl.style.transform = ""; globeEl.style.clipPath = ""; return; }
-  const r = slot.getBoundingClientRect(), W = innerWidth, H = innerHeight;
-  const s = Math.max(r.width / W, r.height / H * 0.84), tx = r.left + r.width / 2 - s * W / 2, ty = r.top + r.height * 0.45 - s * H / 2;   // a little smaller and higher: the caption sits under the globe
-  globeEl.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
-  globeEl.style.clipPath = `inset(${(r.top - ty) / s}px ${W - (r.right - tx) / s}px ${H - (r.bottom - ty) / s}px ${(r.left - tx) / s}px round ${22 / s}px)`;
-}
-addEventListener("resize", dockGlobe);
 
 export function setDash(open) {
   if (open === dashOpen()) return;
   document.body.classList.toggle("dashing", open);
   dash.inert = !open;
   $("#menu").setAttribute("aria-expanded", String(open));
-  $("#menu").setAttribute("aria-label", open ? "Back to the globe" : "Open dashboard");
-  dockGlobe();
+  $("#menu").setAttribute("aria-label", open ? "Close dashboard" : "Open dashboard");
   plant().then((m) => (open ? m.enterDash() : m.leaveDash())).catch(() => {});
 }
 export function showTab(name) {
@@ -435,13 +424,11 @@ export function showTab(name) {
   const section = name === "detail" ? "cases" : name;
   const tabs = [...document.querySelectorAll(".view")];
   tabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === section));
-  seg.style.setProperty("--i", Math.max(0, tabs.findIndex((t) => t.dataset.tab === section)));
   for (const p of ["overview", "places", "cases-pane", "detail", "data"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
   if (name === "data") loadData();
   setDash(true);
 }
 $("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab === "detail" && !ui.selected ? "overview" : ui.tab)));
-slot.addEventListener("click", () => setDash(false));
 $("#needs-pill").addEventListener("click", () => showTab("overview"));
 document.querySelectorAll(".view").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
