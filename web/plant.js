@@ -52,6 +52,12 @@ const MODE_ICON = Object.fromEntries(Object.entries(MODE_SHAPE).map(([m, { box: 
 })]));
 document.querySelector(".legend")?.insertAdjacentHTML("beforeend", Object.entries(MODE_SHAPE).map(([m, { box: [w, h], d }]) =>
   `<span><svg viewBox="0 0 ${w} ${h}" width="15" height="13" fill="${SHIP}" style="vertical-align:-2px;margin-right:5px"><path d="${d}"/></svg>By ${m}</span>`).join(""));
+// a Shipment is a small cream badge with a fine ink ring; its mode glyph sits on top, tinted by risk
+const badgeTex = sprite((x) => {
+  x.shadowColor = "rgba(31,42,36,.22)"; x.shadowBlur = 8; x.shadowOffsetY = 2;
+  x.fillStyle = "#fdfbf6"; x.beginPath(); x.arc(48, 48, 34, 0, Math.PI * 2); x.fill();
+  x.shadowColor = "transparent"; x.strokeStyle = "rgba(31,42,36,.28)"; x.lineWidth = 3; x.stroke();
+});
 const ringTex = sprite((x) => { x.strokeStyle = "#fff"; x.lineWidth = 6; x.beginPath(); x.arc(48, 48, 40, 0, Math.PI * 2); x.stroke(); });
 
 function points(list, size, map = disc, extra = {}) {
@@ -62,6 +68,22 @@ function points(list, size, map = disc, extra = {}) {
     transparent: true, depthWrite: false, alphaTest: 0.02, ...extra }));
 }
 const marker = (color) => new THREE.Sprite(new THREE.SpriteMaterial({ map: ringTex, color, transparent: true, depthTest: false, depthWrite: false }));
+
+// where a Shipment is now: on its own lane, as far along as today sits between departure and arrival
+function onLane(chain, etd, eta, today) {
+  const t0 = Date.parse(etd), t1 = Date.parse(eta), now = Date.parse(today);
+  if (chain.length < 2 || !(t1 > t0) || Number.isNaN(now)) return null;
+  const t = Math.min(1, Math.max(0, (now - t0) / (t1 - t0)));
+  const pts = chain.slice(1).flatMap((b, i) => arcPoints(chain[i], b).slice(i ? 1 : 0));
+  const run = [0];
+  for (let i = 1; i < pts.length; i++) run.push(run[i - 1] + pts[i].distanceTo(pts[i - 1]));
+  const want = t * run[run.length - 1];
+  const i = Math.max(1, run.findIndex((d) => d >= want));
+  const f = (want - run[i - 1]) / ((run[i] - run[i - 1]) || 1);
+  const v = pts[i - 1].clone().lerp(pts[i], f);
+  const r = v.length(), phi = Math.atan2(v.z, -v.x);
+  return { pos: v, lat: Math.asin(v.y / r) * 180 / Math.PI, lon: ((phi * 180 / Math.PI + 360) % 360) - 180 };
+}
 
 // great circle lifted off the surface, same profile as routeGlobe's lanes
 function arcPoints(a, b, lift = 0) {
@@ -363,16 +385,27 @@ function draw() {
   const pp = plant && add("plant", "plant", plant.lat, plant.lon, ACCENT, plant, 1.007);
   const sp = Object.fromEntries(sups.map((s) => [s.supplier_id, add("supplier", s.supplier_id, s.lat, s.lon, RISK[s.open_cases ? s.risk : "none"], s)]));
   const ports = Object.fromEntries((data.ports || []).map((x) => [x.code, add("port", x.code, x.lat, x.lon, PORT, x, 1.004)]));
-  const ships = data.shipments.filter((s) => !s.arrived && s.last_lat != null && s.last_lon != null)
-    .map((s) => add("ship", s.shipment_id || s.reference, s.last_lat, s.last_lon, s.risk === "high" || s.risk === "medium" ? RISK[s.risk] : SHIP, s, 1.01));
+  const chainOf = (s) => {
+    const c = [sp[s.supplier_id], ports[s.origin], ...(s.via || []).map((code) => ports[code]), ports[s.destination], pp].filter(Boolean)
+      .filter((p, i, a) => i === 0 || (p.lat !== a[i - 1].lat || p.lon !== a[i - 1].lon));
+    if (c.length < 2 && sp[s.supplier_id] && pp) c.push(pp);
+    return c;
+  };
+  const ships = data.shipments.filter((s) => !s.arrived).map((s) => {
+    const chain = chainOf(s), from = chain.indexOf(ports[s.origin]);
+    const at = onLane(from >= 0 ? chain.slice(from) : chain, s.etd, s.eta, data.today);
+    const lat = at?.lat ?? s.last_lat, lon = at?.lon ?? s.last_lon;
+    if (lat == null || lon == null) return null;
+    const p = add("ship", s.shipment_id || s.reference, lat, lon, s.risk === "high" || s.risk === "medium" ? RISK[s.risk] : SHIP, s, 1.01);
+    if (at) p.pos = at.pos;   // exactly on the drawn lane, at its height
+    return p;
+  }).filter(Boolean);
 
   // lanes: Supplier -> origin port -> via -> destination port -> plant, one line per leg however many shipments share it
   const legMap = new Map();
   const link = (a, b) => { related.get(a)?.add(b) ?? related.set(a, new Set([b])); related.get(b)?.add(a) ?? related.set(b, new Set([a])); };
   for (const s of data.shipments) {
-    const chain = [sp[s.supplier_id], ports[s.origin], ...(s.via || []).map((c) => ports[c]), ports[s.destination], pp].filter(Boolean)
-      .filter((p, i, a) => i === 0 || (p.lat !== a[i - 1].lat || p.lon !== a[i - 1].lon));
-    if (chain.length < 2 && sp[s.supplier_id] && pp) chain.push(pp);
+    const chain = chainOf(s);
     const sh = byKey.get("h:" + (s.shipment_id || s.reference));
     const keys = [...chain.map((p) => p.key), ...(sh ? [sh.key] : [])];
     keys.forEach((k) => keys.forEach((k2) => k !== k2 && link(k, k2)));
@@ -390,9 +423,13 @@ function draw() {
   }
 
   layer.add(points(Object.values(ports).map((p) => ({ pos: p.pos, color: p.color })), 6));
-  for (const mode of new Set(ships.map((p) => p.data.mode)))  // plane, ship or truck per Shipment
-    layer.add(points(ships.filter((p) => p.data.mode === mode).map((p) => ({ pos: p.pos, color: p.color })),
-      MODE_ICON[mode] ? 22 : 8, MODE_ICON[mode] ?? disc));
+  const badges = points(ships.map((p) => ({ pos: p.pos, color: "#ffffff" })), 21, badgeTex);
+  badges.renderOrder = 2; layer.add(badges);
+  for (const mode of new Set(ships.map((p) => p.data.mode))) {  // plane, ship or truck per Shipment
+    const glyphs = points(ships.filter((p) => p.data.mode === mode).map((p) => ({ pos: p.pos, color: p.color })),
+      MODE_ICON[mode] ? 11 : 6, MODE_ICON[mode] ?? disc);
+    glyphs.renderOrder = 3; layer.add(glyphs);
+  }
   layer.add(points(Object.values(sp).map((p) => ({ pos: p.pos, color: p.color })), 11));
   if (pp) {
     layer.add(points([{ pos: pp.pos, color: ACCENT }], 26, glow));   // normal blend: added light would vanish on cream

@@ -87,9 +87,9 @@ function renderAttention() {
       <span class="n">${ui.cases ? n[k] : "–"}</span><span class="l">${VIEWS[k].title}</span><span class="ls">${VIEWS[k].short}</span><span class="s">${sub}</span></button>`;
   $("#attention").innerHTML =
     tile("active", `${n.closed} closed`) +
+    tile("stoppers", "Arrive after the Run-out Day", n.stoppers ? "high" : "") +
     tile("drafts", "Waiting for your OK to send", n.drafts ? "accent" : "") +
-    tile("human", "Questions and escalations", n.human ? "warn" : "") +
-    tile("stoppers", "Arrive after the Run-out Day", n.stoppers ? "high" : "");
+    tile("human", "Questions and escalations", n.human ? "warn" : "");
 }
 
 function visibleRows() {
