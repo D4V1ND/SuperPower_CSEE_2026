@@ -347,7 +347,7 @@ function renderDetail(d) {
 
   $("#detail").innerHTML = `<div class="detail ${ui.fresh ? "enter" : ""}">
     <header class="d-head">
-      <button type="button" class="back-link" data-back aria-label="Back to where this case was opened from"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M8.5 3L4.5 7l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>${ui.backTo === "overview" ? "Needs you" : ui.backTo === "places" ? "Locations" : ui.backTo === "money" ? "Money" : ui.backTo === "data" ? "Data" : "All cases"}</button>
+      <button type="button" class="back-link" data-back aria-label="Back to where this case was opened from"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M8.5 3L4.5 7l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>${ui.backTo === "overview" ? "Your tasks" : ui.backTo === "places" ? "Locations" : ui.backTo === "money" ? "Money" : ui.backTo === "data" ? "Data" : "All cases"}</button>
       <div class="crumbs">${c.order_number ? `Order ${esc(c.order_number)}${c.line_number ? `/${esc(c.line_number)}` : ""} · ` : ""}${rank ? `Chase Priority #${rank} · ` : ""}${esc(c.case_id)} · ${esc(label(c.bundle))}</div>
       <h2>${esc(s?.name || c.supplier_id)}<span class="sep">/</span><span class="part">${esc(c.part_name || c.part_id || "")}</span></h2>
       <div class="meta">${triggerChip(c)}${stateTag(c)}${tries(c.followup_attempts)}
