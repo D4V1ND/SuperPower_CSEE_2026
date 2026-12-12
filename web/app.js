@@ -15,7 +15,7 @@ const VIEWS = {
   human: { title: "Waiting for a person", short: "With you", test: (c) => c.state === "awaiting_human" && !c.pending_draft },
   stoppers: { title: "Line Stoppers", short: "Stoppers", test: (c) => open(c) && c.line_stopper },
   active: { title: "Open cases", short: "Open", test: open },
-  closed: { title: "Closed", short: "Closed", test: (c) => !open(c) },
+  closed: { title: "Solved cases", short: "Solved", test: (c) => !open(c) },
 };
 
 const ui = { cases: null, error: null, view: "active", selected: null, cursor: null, supplier: null,
@@ -139,10 +139,11 @@ function renderAttention() {
   const tile = (k, sub, tone = "") => `<button class="tile ${tone} ${ui.view === k ? "on" : ""} ${n[k] ? "" : "zero"}" data-view="${k}" title="${VIEWS[k].title}">
       <span class="n">${ui.cases ? n[k] : "–"}</span><span class="l">${VIEWS[k].title}</span><span class="ls">${VIEWS[k].short}</span><span class="s">${sub}</span></button>`;
   $("#attention").innerHTML =
-    tile("active", `${n.closed} closed`) +
+    tile("active", "Still being chased") +
     tile("stoppers", "Arrive after the Run-out Day", n.stoppers ? "high" : "") +
     tile("drafts", "Waiting for your OK to send", n.drafts ? "accent" : "") +
-    tile("human", "Questions and escalations", n.human ? "warn" : "");
+    tile("human", "Questions and escalations", n.human ? "warn" : "") +
+    tile("closed", "Closed with an outcome", n.closed ? "ok" : "");
 }
 
 function visibleRows() {
@@ -154,7 +155,6 @@ function visibleRows() {
 const hintHtml = (h) => esc(h).replace(/`([^`]+)`/g, "<code>$1</code>");
 
 function renderBoard() {
-  $("#board-title").textContent = VIEWS[ui.view].title;
   const f = $("#filter");
   f.hidden = !ui.supplier;
   if (ui.supplier) f.innerHTML = `${esc(ui.supplier.name)} <span aria-hidden="true">×</span>`;
@@ -313,6 +313,10 @@ function renderDetail(d) {
         <button class="btn primary" data-act="run" ${closed ? "disabled" : ""}>Run agent</button>
         <button class="btn" data-act="takeover" ${closed || c.state === "awaiting_human" ? "disabled" : ""}>Take over</button>
         <button class="btn ghost" data-act="close" ${closed ? "disabled" : ""}>Close case</button>
+        <label class="auto" title="On: the agent runs this case by itself whenever it has something to do (new case or a Supplier reply). It still stops for your approval or decision.">
+          <input type="checkbox" role="switch" data-auto ${c.auto_run ? "checked" : ""} ${closed ? "disabled" : ""}>
+          <span class="sw" aria-hidden="true"></span><span>Auto-run</span>
+        </label>
       </div>
     </header>
 
@@ -334,6 +338,17 @@ function renderDetail(d) {
         <div class="mfoot"><span class="muted">Written by the agent. Send-time checks run again when you approve.</span>
           <button class="btn primary" data-act="approve">Approve and send</button></div>
       </div>`) : ""}
+
+    ${section("Thread", messages.filter((m) => m.status !== "draft").length, messages.some((m) => m.status !== "draft") ? `<div class="thread">${messages.filter((m) => m.status !== "draft").map((m) => `
+      <article class="msg ${esc(m.direction)} ${ui.justSent && m.message_id === newestOut ? "sent-in" : ""}" id="msg-${esc(m.message_id)}">
+        <div class="mhead"><span class="dir ${esc(m.direction)}">${m.contact ? (m.direction === "out" ? "Asked colleague" : "Colleague answer") : m.direction === "out" ? "Sent" : "Reply"}</span>
+          <span class="subj">${esc(m.subject)}</span><span class="muted">${fmtTime(m.at)}</span>
+          <span class="addr">${esc(m.contact ? `${m.direction === "out" ? "to" : "from"} ${m.contact.name}, ${m.contact.role}`
+            : m.direction === "out" ? `to ${s?.email || m.supplier_id}${m.approved_by ? ` · approved by ${m.approved_by}` : ""}` : `from ${s?.name || m.supplier_id}`)}</span></div>
+        ${bodyHtml(m.body_text)}
+        ${m.classification ? `<div class="read"><span class="tag">Agent read</span><span>${esc(label(m.classification.category))}</span>${Object.entries(m.classification.extracted || {})
+          .filter(([, v]) => v != null && v !== false && typeof v !== "object").map(([k, v]) => `<span>${esc(label(k))} <b>${esc(v === true ? "yes" : v)}</b></span>`).join("")}</div>` : ""}
+      </article>`).join("")}</div>` : empty(closed ? "No emails on this case." : "No emails yet. Run the agent to write the first chase."))}
 
     ${section("Order Line", null, o ? `<div class="facts">
       ${fact("Ordered", num(o.ordered_qty ?? o.quantity)) + fact("Open", num(o.open_qty)) + fact("Received", num(o.received_qty))
@@ -364,16 +379,6 @@ function renderDetail(d) {
     ${candidates.length ? section("Other Suppliers", candidates.length, `<table class="ev"><tbody>${candidates.map((x) => `<tr>
       <td class="k">${esc(x.supplier_id)}</td><td class="v">${esc(label(x.status))}</td><td>${x.offer ? esc(JSON.stringify(x.offer)) : ""}</td></tr>`).join("")}</tbody></table>`) : ""}
 
-    ${section("Thread", messages.filter((m) => m.status !== "draft").length, messages.some((m) => m.status !== "draft") ? `<div class="thread">${messages.filter((m) => m.status !== "draft").map((m) => `
-      <article class="msg ${esc(m.direction)} ${ui.justSent && m.message_id === newestOut ? "sent-in" : ""}" id="msg-${esc(m.message_id)}">
-        <div class="mhead"><span class="dir ${esc(m.direction)}">${m.direction === "out" ? "Sent" : "Reply"}</span>
-          <span class="subj">${esc(m.subject)}</span><span class="muted">${fmtTime(m.at)}</span>
-          <span class="addr">${esc(m.direction === "out" ? `to ${s?.email || m.supplier_id}${m.approved_by ? ` · approved by ${m.approved_by}` : ""}` : `from ${s?.name || m.supplier_id}`)}</span></div>
-        ${bodyHtml(m.body_text)}
-        ${m.classification ? `<div class="read"><span class="tag">Agent read</span><span>${esc(label(m.classification.category))}</span>${Object.entries(m.classification.extracted || {})
-          .filter(([, v]) => v != null && v !== false && typeof v !== "object").map(([k, v]) => `<span>${esc(label(k))} <b>${esc(v === true ? "yes" : v)}</b></span>`).join("")}</div>` : ""}
-      </article>`).join("")}</div>` : empty(closed ? "No emails on this case." : "No emails yet. Run the agent to write the first chase."))}
-
     ${section("Agent trace", trace.length, trace.length ? `<ol class="trace">${trace.map((e) => {
       const t = traceLine(e);
       return `<li class="tr-${esc(e.kind)} ${e.actor?.startsWith("human") ? "tr-human" : ""} ${e.error ? "tr-err" : ""}"><span class="t">${fmtTime(e.ts)}</span><span class="k">${esc(t.k)}</span><span class="d">${t.d}</span></li>`;
@@ -393,6 +398,15 @@ $("#detail").addEventListener("submit", async (e) => {
   if (ok) { notify({ title: "Answer saved", body: `${caseName(ui.selected)}: run the agent to act on it.`, caseId: ui.selected }); await refresh(); openCase(ui.selected); }
 });
 
+$("#detail").addEventListener("change", async (e) => {
+  const t = e.target.closest("[data-auto]");
+  if (!t) return;
+  try {
+    await api(`/api/cases/${encodeURIComponent(ui.selected)}/auto`, { method: "POST", body: JSON.stringify({ on: t.checked }) });
+    toast(t.checked ? "Auto-run on: the agent takes it from here" : "Auto-run off: run the agent yourself");
+    refresh();
+  } catch (err) { t.checked = !t.checked; toast(err.message, true); }
+});
 $("#detail").addEventListener("click", async (e) => {
   if (e.target.closest("[data-back]")) return showTab(ui.backTo || "cases");
   if (e.target.closest("[data-reopen]")) return openCase(ui.selected);
@@ -444,6 +458,121 @@ async function loadData() {
   </div>`;
 }
 
+// ---- money: what a stopped line costs, how reliably Suppliers deliver, what Parts cost ------------------
+const money = (v, cur, digits = 0) => v == null ? "–" : cur
+  ? Number(v).toLocaleString("en-GB", { style: "currency", currency: cur, maximumFractionDigits: digits, minimumFractionDigits: digits })
+  : Number(v).toLocaleString("en-GB", { maximumFractionDigits: digits });
+const month = (iso) => iso ? new Date(iso.slice(0, 10) + "T12:00:00").toLocaleDateString("en-GB", { month: "short", year: "numeric" }) : "–";
+const pct = (a, b) => b ? Math.round((100 * a) / b) : null;
+const signed = (x) => x == null ? "" : `${x > 0 ? "+" : ""}${x}%`;
+
+// one step line per Supplier, price over time; the title lists every step for hover and screen readers
+function priceLine(steps, today) {
+  const t = (d) => new Date(d).getTime(), x0 = t(steps[0].date), x1 = Math.max(t(today), x0 + 1);
+  const ps = steps.map((s) => s.price), lo = Math.min(...ps), hi = Math.max(...ps), W = 120, H = 22;
+  const X = (d) => 2 + ((t(d) - x0) / (x1 - x0)) * (W - 4), Y = (p) => hi === lo ? H / 2 : H - 3 - ((p - lo) / (hi - lo)) * (H - 6);
+  const pts = steps.flatMap((s, i) => [...(i ? [[X(s.date), Y(steps[i - 1].price)]] : []), [X(s.date), Y(s.price)]]).concat([[W - 2, Y(ps.at(-1))]]);
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img"><title>${esc(steps.map((s) => `${fmtDate(s.date)}: ${s.price}`).join(", "))}</title>
+    <polyline points="${pts.map((p) => p.map((v) => v.toFixed(1)).join(",")).join(" ")}"/></svg>`;
+}
+
+async function loadSettings() {
+  const box = $("#settings");
+  let s;
+  try { s = await api("/api/settings"); } catch (e) {
+    box.innerHTML = `<div class="state-msg"><b>Could not load the settings</b><span>${esc(e.message)}</span></div>`; return;
+  }
+  box.innerHTML = `<header class="d-head"><div class="crumbs">How the agent signs and where its data comes from</div><h2>Settings</h2></header>
+    <form class="settings">
+      <section class="mtile"><h3>Personal</h3>
+        <label>Agent name<input name="agent_name" value="${esc(s.agent_name)}" placeholder="Supplier Chaser" autocomplete="off">
+          <small>How the agent signs its emails to your colleagues.</small></label>
+        <label>Signature<textarea name="signature" rows="4" placeholder="${esc(s.agent_name || s.sender || "Your name\nProcurement, Your Company")}">${esc(s.signature)}</textarea>
+          <small>The lines under “Kind regards,” in every email to Suppliers. Empty: the agent name, else the sending address.</small></label>
+        <div class="ro">Sends from <b>${esc(s.sender || "no address set")}</b></div>
+      </section>
+      <section class="mtile"><h3>Integrations</h3>
+        <label>Data API address<input name="DATA_API_URL" type="url" value="${esc(s.DATA_API_URL)}" autocomplete="off" required>
+          <small>Where your orders, stock and Supplier files come from. The app reads <code>/api/v1/files</code> there and refreshes every few minutes.</small></label>
+        <label>API token<input name="LIO_TOKEN" type="password" placeholder="${s.LIO_TOKEN_set ? "Saved. Leave empty to keep it" : "Not set"}" autocomplete="new-password">
+          <small>Sent as a Bearer token. It is stored on this computer and never shown again.</small></label>
+        <div class="srow"><button type="button" class="btn" data-do="test">Test connection</button><span class="muted" id="test-out" role="status"></span></div>
+      </section>
+      <div class="srow"><button class="btn primary">Save settings</button></div>
+    </form>`;
+  const form = box.querySelector("form");
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try { await api("/api/settings", { method: "PUT", body: JSON.stringify(Object.fromEntries(new FormData(form))) }); }
+    catch (e) { toast(e.message, true); return; }
+    toast("Settings saved. The next email and data refresh use them."); loadSettings();
+  });
+  form.querySelector("[data-do=test]").addEventListener("click", async () => {
+    const out = $("#test-out"); out.textContent = "Testing the saved settings…";
+    const r = await api("/api/settings/test", { method: "POST" }).catch((e) => ({ ok: false, error: e.message }));
+    out.textContent = r.ok ? `Connected: ${r.files} files` : `Failed: ${r.error}`;
+  });
+}
+
+async function loadMoney() {
+  const box = $("#money");
+  box.innerHTML = detailSkeleton();
+  let d;
+  try { d = await api("/api/money"); } catch (e) {
+    box.innerHTML = `<div class="state-msg"><b>Could not load the money view</b><span>${esc(e.message)}</span></div>`; return;
+  }
+  const lines = d.lines.filter((l) => l.per_day != null), cur = lines[0]?.currency;
+  const total = lines.every((l) => l.currency === cur) ? lines.reduce((s, l) => s + l.per_day, 0) : null;
+  const lineTile = (l) => {
+    const o = l.first_out, r = o ? runOutRisk(o.run_out_day, o.line_stopper) : "none", dd = o ? daysTo(o.run_out_day) : null;
+    return `<div class="mtile">
+      <div class="ml">${esc(l.line || l.product_id)} <span class="muted">${esc(l.name || l.product_id)}</span></div>
+      <div class="mv">${money(l.per_day, l.currency)}<small> / day</small></div>
+      <div class="ms">${num(l.units_per_day)} pumps × ${money(l.unit_cost, l.currency, 2)}</div>
+      ${o ? `<div class="mo risk-${r}">${o.line_stopper ? "Line Stopper: " : "First to run out: "}${esc(o.name || o.part_id)}, ${fmtDate(o.run_out_day)}${dd != null ? ` (${dd} d)` : ""}</div>` : ""}
+    </div>`;
+  };
+  const supRow = (s) => {
+    const p = pct(s.on_time, s.delivered);
+    return `<div class="bar mrel" title="${esc(`${s.on_time} of ${s.delivered} delivered Order Lines arrived complete by the requested date`)}">
+      <div class="t"><span class="name">${esc(s.name)}</span><span class="num"><b>${p == null ? "–" : p + "%"}</b> on time <span class="muted">${s.on_time} of ${s.delivered}</span></span></div>
+      <div class="track">${p != null ? `<div class="fill" style="width:${Math.max(2, p)}%"></div>` : ""}</div>
+      <div class="msub">${s.avg_days_late != null ? `Late ones averaged ${s.avg_days_late} d` : "Never late"}${s.slipping ? ` · <span class="risk-medium">${s.slipping} open line${s.slipping === 1 ? "" : "s"} promised ${s.avg_slip_days} d later than asked</span>` : ""} · since ${month(s.since)}</div>
+    </div>`;
+  };
+  const partRow = (p) => {
+    const r = runOutRisk(p.run_out_day, p.line_stopper), dd = daysTo(p.run_out_day);
+    const sole = p.suppliers.length === 1;
+    return `<div class="mpart">
+      <div class="mph"><span class="name">${esc(p.name || p.part_id)}</span>
+        <span class="num">${p.run_out_day ? `<b class="risk-${r}">${fmtDate(p.run_out_day)}</b> <span class="muted">${dd} d</span>` : `<span class="muted">covered</span>`}</span></div>
+      ${p.suppliers.map((s) => {
+        const late = s.lead_days != null && dd != null && s.lead_days > dd;
+        return `<div class="msup">
+          <span class="a">${esc(s.name)}</span>
+          ${priceLine(s.steps, d.today)}
+          <span class="b"><b>${money(s.price, s.currency, 2)}</b> ${s.change_pct ? `<span class="${s.change_pct > 0 ? "risk-medium" : ""}">${signed(s.change_pct)}</span>` : `<span class="muted">no change</span>`}<small>since ${month(s.since)}</small></span>
+          <span class="c">${s.lead_days != null ? `${s.lead_days} d lead` : "–"}<small class="${late ? "risk-high" : ""}">${dd == null || s.lead_days == null ? "" : late ? "a new order lands after run-out" : "a new order lands in time"}</small></span>
+        </div>`; }).join("")}
+      ${sole ? `<div class="msub">Only one Supplier on record: no backup if it slips.</div>` : ""}
+    </div>`;
+  };
+  const assumed = d.parts.some((p) => p.suppliers.some((s) => s.currency_assumed));
+  box.innerHTML = `<div class="detail money">
+    <header class="d-head"><div class="crumbs">From the Claims since ${month(d.suppliers.reduce((a, s) => !a || s.since < a ? s.since : a, null))}</div><h2>Money</h2>
+      <div class="meta muted">What a stopped line costs, how reliably Suppliers deliver, and what each Part has cost.</div></header>
+    ${d.hint ? `<div class="alert soft">${hintHtml(d.hint)}</div>` : ""}
+    ${section("What a stopped line costs", null, lines.length ? `<div class="mtiles">${lines.map(lineTile).join("")}</div>
+      ${total != null ? `<div class="msub">${money(total, cur)} a day if every line stops. Standard cost, the cost to build a pump; selling price and margin are not in the data.</div>` : ""}`
+      : empty("No standard cost per product found in the data."))}
+    ${section("How reliably Suppliers deliver", null, d.suppliers.length ? d.suppliers.map(supRow).join("")
+      : empty("No delivered Order Lines yet."), `<span class="muted">On time: complete by the requested date</span>`)}
+    ${section("What each Part costs, by Supplier", null, d.parts.length ? d.parts.map(partRow).join("")
+      + (assumed ? `<div class="msub">Older order lines carry no currency; they are shown in the one currency the same Supplier uses for that Part.</div>` : "")
+      : empty("No priced Order Lines yet."), `<span class="muted">Earliest Run-out Day first</span>`)}
+  </div>`;
+}
+
 // ---- top bar -------------------------------------------------------------
 async function loadEvents() {
   const ev = await api("/api/events?limit=12");
@@ -482,8 +611,10 @@ export function showTab(name) {
   const section = name === "detail" ? ui.backTo || "cases" : name;
   const tabs = [...document.querySelectorAll(".view")];
   tabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === section));
-  for (const p of ["overview", "places", "cases-pane", "detail", "data"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
+  for (const p of ["overview", "places", "cases-pane", "detail", "money", "data", "settings"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
   if (name === "data") loadData();
+  if (name === "money") loadMoney();
+  if (name === "settings") loadSettings();
   setDash(true);
 }
 $("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab)));
@@ -530,15 +661,17 @@ function needCard(n) {
   if (kind === "approval") {
     body = `<div class="draft"><b>${esc(n.draft.subject || "(no subject)")}</b><p>${esc(clamp(splitBody(n.draft.body).english || splitBody(n.draft.body).native))}</p></div>`;
     foot = `<button class="btn primary" data-do="approve">Approve and send</button>`;
-  } else if (kind === "question") {
+  } else if (kind === "question" && (n.questions || []).length) {
     body = (n.questions || []).map((q) => `<form class="question" data-qid="${esc(q.qid)}"><label>${esc(q.text)}</label>
       <div class="qrow"><input name="answer" placeholder="Your answer" autocomplete="off"><button class="btn primary">Send answer</button></div></form>`).join("")
       || `<p class="dnote">The agent is waiting on you. Open the case to see why.</p>`;
+  } else if (!e) {
+    body = `<p class="dnote">The agent is waiting on you. Open the case to see why.</p>`;
   } else {
     body = `${e?.brief ? `<p class="brief">${esc(clamp(e.brief, 520))}</p>` : ""}
-      ${(e?.options || []).map((o) => `<div class="opt ${o.key === e.recommended ? "rec" : ""}"><b>${esc(o.label)}</b>${o.key === e.recommended ? `<span class="tagr">Agent recommends</span>` : ""}<span>${esc(o.consequence)}</span></div>`).join("")}
-      ${e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
-    foot = `<button class="btn" data-do="takeover">Take over</button>`;
+      ${(e?.options || []).map((o) => `<button class="opt ${o.key === e.recommended ? "rec" : ""}" data-do="decide" data-opt="${esc(o.key)}"><b>${esc(o.label)}</b>${o.key === e.recommended ? `<span class="tagr">Agent recommends</span>` : ""}<span>${esc(o.consequence)}</span></button>`).join("")}
+      ${e?.asked ? `<div class="muted owner">Emailed to ${esc(e.asked)}: their reply decides, or pick an option here</div>`
+        : e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
   }
   return `<article class="need ${k.tone}" data-case="${esc(n.case_id)}">
     <header><span class="kind">${k.title}</span><span class="when">${n.since ? ago(n.since) : ""}</span></header>
@@ -579,8 +712,10 @@ $("#needs").addEventListener("click", async (e) => {
   const id = b.closest(".need").dataset.case, act = b.dataset.do;
   if (act === "open") return openCase(id);
   const ok = await busy(b, async () => {
-    await api(`/api/cases/${encodeURIComponent(id)}/${act}`, { method: "POST", body: "{}" });
-    notify({ title: DONE[act], body: caseName(id), caseId: id });
+    const r = await api(`/api/cases/${encodeURIComponent(id)}/${act}`, { method: "POST", body: JSON.stringify({ option: b.dataset.opt }) });
+    notify(act === "approve" ? { title: DONE.approve, body: caseName(id), caseId: id }
+      : r.state === "closed" ? { title: "Decided: case closed", body: caseName(id), caseId: id }
+      : { title: "Decision saved", body: `${caseName(id)}: back to the agent. Run it to act on your choice.`, caseId: id });
   });
   if (ok) await refresh();
 });

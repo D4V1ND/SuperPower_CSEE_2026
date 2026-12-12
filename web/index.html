@@ -43,7 +43,9 @@
         <button data-tab="cases" class="view active" role="tab">Cases</button>
         <button data-tab="overview" class="view" role="tab">Your tasks<span id="needs-n" class="badge" hidden></span></button>
         <button data-tab="places" class="view" role="tab">Locations</button>
+        <button data-tab="money" class="view" role="tab">Money</button>
         <button data-tab="data" class="view" role="tab">Data</button>
+        <button data-tab="settings" class="view" role="tab">Settings</button>
       </nav>
 
       <div class="dash-main">
@@ -73,7 +75,6 @@
 
         <section id="cases-pane" class="pane board" aria-label="Case board">
           <div class="board-head">
-            <h1 id="board-title" class="board-title">Open cases</h1>
             <button id="filter" class="filter" hidden title="Clear supplier filter"></button>
           </div>
           <div id="attention" class="attention"></div>
@@ -88,7 +89,9 @@
         </section>
 
         <div id="detail" class="pane" hidden></div>
+        <div id="money" class="pane" hidden></div>
         <div id="data" class="pane" hidden></div>
+        <div id="settings" class="pane" hidden></div>
       </div>
     </section>
 

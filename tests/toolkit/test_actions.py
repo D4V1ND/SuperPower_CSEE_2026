@@ -196,7 +196,9 @@ def test_send_rfq_per_candidate_and_scope_rules(env):
     _attach(con, case, ["S-2", "S-4"])
     r = run(ta.send_rfq, mk(), case_id=case["case_id"], candidate_supplier_ids=["S-2"], conditions={**COND, "quantity": "500"}, evidence=EV)
     assert not r["ok"]                                         # weaker than the original
-    r = run(ta.send_rfq, mk(), case_id=case["case_id"], candidate_supplier_ids=["S-2", "S-4"], conditions=COND, evidence=EV)
+    r = run(ta.send_rfq, mk(), case_id=case["case_id"], candidate_supplier_ids=["S-2"], conditions={**COND, "need_date": "2026-03-10"}, evidence=EV)
+    assert not r["ok"] and "need date" in r["message"]         # later than the line can wait (need date 03-09)
+    r = run(ta.send_rfq, mk(), case_id=case["case_id"], candidate_supplier_ids=["S-2", "S-4"], conditions={**COND, "need_date": "2026-03-09"}, evidence=EV)
     assert r["ok"] and [x["status"] for x in r["result"]["refs"]] == ["dry_run", "dry_run"]
     assert {m.to for m in tr.sent} == {"orders@beta.example", "po@delta.example"}
     assert "not an order" in tr.sent[0].body
