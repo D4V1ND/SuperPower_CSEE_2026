@@ -130,3 +130,28 @@ def test_human_answer_close_and_approve(env, monkeypatch):
     d = c.get(f"/api/cases/{b['stopper']}").json()
     assert d["case"]["state"] == "awaiting_reply" and d["draft"] is None
     assert d["trace"][-1]["actor"] == "human:j.doe"
+
+
+def test_plant_shows_suppliers_ports_and_positions_from_the_portal_before_the_pipeline_has_run(env, tmp_path, monkeypatch):
+    c, b, m = env
+    monkeypatch.setattr(m, "CLAIMS_DB", tmp_path / "nope.sqlite")
+    root = m.DATA_ROOT
+    (root / "acme" / "master").mkdir(parents=True)
+    (root / "acme" / "erp").mkdir(parents=True)
+    (root / "acme" / "master" / "ports.csv").write_text("locode,name,country,lat,lon,mode\nDEHAM,Hamburg,DE,53.54,9.98,sea\n")
+    (root / "acme" / "erp" / "open_shipments.csv").write_text(
+        "shipment_id,reference,supplier_id,po_numbers,material_ids,origin,destination,eta,status,last_lat,last_lon\n"
+        "SHP-1,REF1,S-1,PO-100,P-1001,KRPUS,DEHAM,2026-12-20,in_transit,50.1,8.2\n")
+    p = c.get("/api/plant").json()
+    assert [s["supplier_id"] for s in p["suppliers"]] == ["S-1"] and p["suppliers"][0]["lat"] == 48.1
+    assert p["shipments"][0]["last_lat"] == 50.1 and p["shipments"][0]["supplier_id"] == "S-1"
+    assert [x["code"] for x in p["ports"]] == ["DEHAM"]               # KRPUS has no coordinates, so it is not drawn
+
+
+def test_a_supplier_the_claims_know_only_by_id_gets_the_name_from_its_profile(env):
+    c, b, m = env
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.execute("create table supplier (supplier_id, name, country, email, language, src_file, src_row, src_time)")
+    con.execute("insert into supplier values ('S-1', null, null, null, null, 'x.csv', 2, '2026-01-01')")
+    assert m.suppliers(con)["S-1"]["name"] == "Alpha GmbH"          # from suppliers/S-1/profile.csv

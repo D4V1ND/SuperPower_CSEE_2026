@@ -25,6 +25,8 @@ from pydantic import BaseModel
 
 from data_factory import backend
 
+from app import places
+
 from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
 
@@ -130,7 +132,12 @@ def suppliers(con) -> dict[str, dict]:
     by: dict[str, list] = {}
     for r in rows(con, f"select * from {table}"):
         by.setdefault(r["supplier_id"], []).append(r)
-    return {k: {**newest(v), "src": src(newest(v))} for k, v in by.items()}
+    out = {k: {**newest(v), "src": src(newest(v))} for k, v in by.items()}
+    named = places.profiles(DATA_ROOT)   # a Supplier the Claims know only by id still has its name in its profile
+    for k, v in out.items():
+        if not v.get("name") and named.get(k, {}).get("name"):
+            v["name"] = named[k]["name"]
+    return out
 
 
 def part_names(con) -> dict[str, str]:
@@ -456,6 +463,13 @@ def doc(path: str):
 
 
 # plant (globe) -------------------------------------------------------------------
+def _used_ports(ships: list[dict]) -> list[dict]:
+    """The ports and airports on a shipment's route (origin, via, destination) that have coordinates."""
+    known = places.ports(DATA_ROOT)
+    codes = {c for s in ships for c in [s.get("origin"), s.get("destination"), *(s.get("via") or [])] if c}
+    return [known[c] for c in sorted(codes) if c in known]
+
+
 @app.get("/api/plant")
 def plant():
     cl = claims()
@@ -482,22 +496,32 @@ def plant():
     coords = coordinates()
     by_sup = {r["supplier_id"]: r for r in coords if r.get("supplier_id")}
     site = next((r for r in coords if any(str(v).strip().lower() == "plant" for v in r.values())), None)
+    base, profs, comps = suppliers(cl), places.profiles(DATA_ROOT), places.components(DATA_ROOT)
     out_sup = []
-    for sid, s in suppliers(cl).items():
+    for sid in [*base, *(i for i in profs if i not in base)]:
+        s, pr = base.get(sid) or {}, profs.get(sid) or {}
         c = by_sup.get(sid, {})
         mine = [(x["order_number"], x["part_id"]) for x in open_cases if x["supplier_id"] == sid]
-        out_sup.append({"supplier_id": sid, "name": s.get("name") or sid, "country": s.get("country"),
-                        "language": s.get("language"), "email": s.get("email"), "city": c.get("city"),
-                        "lat": _float(c.get("lat")), "lon": _float(c.get("lon")), "src": s.get("src"),
-                        "coord_src": {"file": c["_file"], "row": c["_row"]} if c else None,
-                        "open_cases": len(mine), "risk": worst(mine)})
+        out_sup.append({"supplier_id": sid, "name": s.get("name") or pr.get("name") or sid,
+                        "country": s.get("country") or pr.get("country"), "language": s.get("language") or pr.get("language"),
+                        "email": s.get("email") or pr.get("email"), "city": c.get("city") or pr.get("city"),
+                        "lat": _float(c.get("lat")) if c else pr.get("lat"), "lon": _float(c.get("lon")) if c else pr.get("lon"),
+                        "src": s.get("src") or pr.get("src"),
+                        "coord_src": {"file": c["_file"], "row": c["_row"]} if c else pr.get("src"),
+                        "open_cases": len(mine), "risk": worst(mine),
+                        "profile": {k: pr.get(k) for k in ("legal_name", "category", "currency", "payment_terms", "incoterm",
+                                                           "since", "status", "qualification", "contact", "phone", "notes")},
+                        "supplies": comps.get(sid, [])})
+    ships = places.enrich_shipments(DATA_ROOT, ships) if ships else places.open_shipments(DATA_ROOT)
     out_ship = []
     for s in ships:
         pairs = [tuple(c[:2]) for c in s["carries"]]
         sids = sorted({supplier_of.get(o) for o, _ in pairs} - {None})
         out_ship.append({"reference": s.get("reference"), "shipment_id": s.get("shipment_id"), "eta": s.get("eta"),
                          "eta_prev": s.get("eta_prev"), "status": s.get("status"), "carries": pairs,
-                         "supplier_id": sids[0] if sids else None, "src": s["src"],
+                         "supplier_id": s.get("supplier_id") or (sids[0] if sids else None), "src": s["src"],
+                         **{k: s.get(k) for k in ("mode", "carrier", "origin", "via", "destination", "etd", "note",
+                                                  "last_lat", "last_lon", "updated_at")},
                          "arrived": bool(s.get("eta") and str(s["eta"])[:10] <= t and
                                          re.search(r"arriv|deliver|receiv", str(s.get("status") or ""), re.I)),
                          "risk": worst([(o, p) for o, p in pairs if p != "*"] or
@@ -508,6 +532,7 @@ def plant():
                   "src": {"file": site["_file"], "row": site["_row"]}} if site else None,
         "suppliers": out_sup,
         "shipments": out_ship,
+        "ports": _used_ports(out_ship),
         "hint": None if cl else HINT_CLAIMS,
     }
 

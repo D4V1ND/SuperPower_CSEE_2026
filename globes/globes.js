@@ -61,7 +61,7 @@ function softDot() {
 // Timing (seconds): momentum glide 0.65 time-constant, idle spin eases back in over 1.8 after a
 // 0.4 hold, tilt settles to rest with a 1.4 time-constant.
 // ---------------------------------------------------------------------------------------------
-function stage(el, { spin, tilt = 0.3, lon = 0 }, build) {
+function stage(el, { spin, tilt = 0.3, lon = 0, frame: fitTo = 1.28 }, build) {   // frame: smaller fills more of the box
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   const canvas = renderer.domElement;
@@ -77,12 +77,23 @@ function stage(el, { spin, tilt = 0.3, lon = 0 }, build) {
   const update = build(ctx) || (() => {});
   const hooks = [];
   const handle = { scene, globe, camera, canvas, hold: false, onFrame: fn => hooks.push(fn) };
+  // Camera focus: flyTo eases the globe to face a point and dollies in; flyHome eases back and lets it spin again.
+  // zoom 1 is the default framing. Dragging releases the facing lock but keeps the zoom.
+  let dist = 4, zoom = 1, zoomTo = 1, focus = null;
+  const TAU = Math.PI * 2, wrap = a => ((a + Math.PI) % TAU + TAU) % TAU - Math.PI;
+  handle.flyTo = (lat, lon, z = 2) => {
+    focus = { yaw: faceLon(lon), pitch: THREE.MathUtils.clamp((lat * Math.PI) / 180, -1.0, 1.0) };
+    zoomTo = THREE.MathUtils.clamp(z, 1, 4);
+  };
+  handle.flyHome = () => { focus = null; zoomTo = 1; };
+  handle.isZoomed = () => zoomTo > 1.001;
 
   const fit = () => {
     const w = el.clientWidth || 1, h = el.clientHeight || 1;
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
-    camera.position.set(0, 0, 1.28 / (Math.tan((15 * Math.PI) / 180) * Math.min(1, w / h)));
+    dist = fitTo / (Math.tan((15 * Math.PI) / 180) * Math.min(1, w / h));
+    camera.position.set(0, 0, dist / zoom);
     camera.updateProjectionMatrix();
     ctx.px = h * renderer.getPixelRatio(); // device px of canvas height, for point sizes
   };
@@ -97,7 +108,7 @@ function stage(el, { spin, tilt = 0.3, lon = 0 }, build) {
 
   let dragging = false, lx = 0, ly = 0, lt = 0, vel = 0, sinceRelease = 0;
   const down = e => {
-    dragging = true; vel = 0; lx = e.clientX; ly = e.clientY; lt = e.timeStamp;
+    dragging = true; vel = 0; focus = null; lx = e.clientX; ly = e.clientY; lt = e.timeStamp;
     canvas.setPointerCapture(e.pointerId); canvas.style.cursor = 'grabbing';
   };
   const move = e => {
@@ -119,6 +130,11 @@ function stage(el, { spin, tilt = 0.3, lon = 0 }, build) {
   canvas.addEventListener('pointermove', move);
   canvas.addEventListener('pointerup', up);
   canvas.addEventListener('pointercancel', up);
+  canvas.addEventListener('wheel', e => {
+    if (!handle.zoomOnWheel) return;
+    e.preventDefault();
+    zoomTo = THREE.MathUtils.clamp(zoomTo * Math.exp(-e.deltaY * 0.0015), 1, 4);
+  }, { passive: false });
 
   const ease = t => 0.5 - 0.5 * Math.cos(Math.PI * THREE.MathUtils.clamp(t, 0, 1)); // easeInOutSine
   let raf, last = performance.now();
@@ -130,9 +146,20 @@ function stage(el, { spin, tilt = 0.3, lon = 0 }, build) {
     if (!dragging) {
       sinceRelease += dt;
       vel *= Math.exp(-dt / 0.65);
-      const idle = still || handle.hold ? 0 : spin * ease((sinceRelease - 0.4) / 1.8);
-      globe.rotation.y += (idle + vel) * dt;
-      globe.rotation.x += (tilt - globe.rotation.x) * (1 - Math.exp(-dt / 1.4));
+      if (focus) {
+        const k = still ? 1 : 1 - Math.exp(-dt / 0.3);
+        globe.rotation.y += wrap(focus.yaw - globe.rotation.y) * k;
+        globe.rotation.x += (focus.pitch - globe.rotation.x) * k;
+      } else {
+        const zoomed = zoomTo > 1.001;
+        const idle = still || handle.hold || zoomed ? 0 : spin * ease((sinceRelease - 0.4) / 1.8);
+        globe.rotation.y += (idle + vel) * dt;
+        if (!zoomed) globe.rotation.x += (tilt - globe.rotation.x) * (1 - Math.exp(-dt / 1.4));
+      }
+    }
+    if (Math.abs(zoomTo - zoom) > 1e-4) {
+      zoom += (zoomTo - zoom) * (still ? 1 : 1 - Math.exp(-dt / 0.32));
+      camera.position.z = dist / zoom;
     }
     update(ctx, dt);
     for (const fn of hooks) fn(dt, ctx.time);

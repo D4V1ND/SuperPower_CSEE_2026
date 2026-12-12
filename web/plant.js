@@ -1,31 +1,43 @@
-// Plant view: the teammate's globe (../globes/globes.js) driven by /api/plant and /api/parts.
-// The plant, every Supplier with known coordinates, and each Shipment on its Supplier -> plant lane. Shipments
-// carry an ETA but no position, so the lane is drawn whole and the comet only says "on its way".
+// The globe: the plant, every Supplier with coordinates, the ports on their routes and each Shipment at its last
+// reported position (the teammate's globe, ../globes/globes.js, driven by /api/plant and /api/parts).
+// Hover a marker for the facts that matter. Click it, or pick it in the sidebar, and the camera flies in while the
+// panel on the right shows that location's overview. Esc or the close button flies back out.
 import * as THREE from "three";
 import { routeGlobe, latLon } from "../globes/globes.js";
-import { api, filterSupplier, runOutRisk, daysTo } from "./app.js";
+import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink } from "./app.js";
 
-const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e9e4d8", none: "#8a857c" }; // same values as the .globe panel in style.css
-const ACCENT = "#88b6a3";
+const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e6dcee", none: "#6f6779" }; // same values as style.css
+const ACCENT = "#ffcda7", SHIP = "#c9b3ff", PORT = "#aaa2b3";
+const ZOOM = { plant: 2.1, supplier: 2.3, port: 2.7, ship: 2.7 };
+const RISK_TEXT = { high: "Line Stopper", medium: "Runs out within 14 days", low: "Run-out later" };
+const TRIGGER = { line_stopper: "Line Stopper", late_confirmation: "No confirmation", shipment_delay: "Shipment late",
+  price_diff: "Price differs", qty_diff: "Quantity differs", data_mismatch: "Data mismatch" };
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-const fmtDate = (iso) => iso ? new Date(iso + "T12:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "–";
+const fmtDate = (iso) => iso ? new Date(String(iso).slice(0, 10) + "T12:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "–";
+const words = (s) => String(s || "").replaceAll("_", " ");
+const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const money = (n, cur) => n == null ? "–" : `${Number(n).toLocaleString("en-GB", { maximumFractionDigits: 2 })} ${cur || ""}`.trim();
+// what a Supplier's risk chip says: the worst open case, or just that cases are open when we have no run-out for them
+const chip = (d) => d.open_cases ? (RISK_TEXT[d.risk] || "Open cases") : "No open cases";
+const chipLevel = (d) => d.open_cases ? (d.risk === "none" ? "low" : d.risk) : "none";
 
 const el = document.getElementById("globe");
-let g, layer, picks = [], comets = [], labels = [], tip, hover = null;
+const dossier = document.getElementById("dossier");
+let g, layer, ring, hoverRing, tip;
+let data = null, parts = [], places = [], byKey = new Map(), legs = [], labels = [], related = new Map();
+let hover = null, focusKey = null;
 
-const disc = (() => {
-  const c = document.createElement("canvas"); c.width = c.height = 64;
-  const x = c.getContext("2d");
-  x.fillStyle = "#fff"; x.beginPath(); x.arc(32, 32, 26, 0, Math.PI * 2); x.fill();
-  return new THREE.CanvasTexture(c);
-})();
-const glow = (() => {
-  const c = document.createElement("canvas"); c.width = c.height = 64;
-  const x = c.getContext("2d"), grd = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+const sprite = (draw) => {
+  const c = document.createElement("canvas"); c.width = c.height = 96;
+  draw(c.getContext("2d")); return new THREE.CanvasTexture(c);
+};
+const disc = sprite((x) => { x.fillStyle = "#fff"; x.beginPath(); x.arc(48, 48, 38, 0, Math.PI * 2); x.fill(); });
+const glow = sprite((x) => {
+  const grd = x.createRadialGradient(48, 48, 0, 48, 48, 48);
   grd.addColorStop(0, "rgba(255,255,255,1)"); grd.addColorStop(0.25, "rgba(255,255,255,.55)"); grd.addColorStop(1, "rgba(255,255,255,0)");
-  x.fillStyle = grd; x.fillRect(0, 0, 64, 64);
-  return new THREE.CanvasTexture(c);
-})();
+  x.fillStyle = grd; x.fillRect(0, 0, 96, 96);
+});
+const ringTex = sprite((x) => { x.strokeStyle = "#fff"; x.lineWidth = 6; x.beginPath(); x.arc(48, 48, 40, 0, Math.PI * 2); x.stroke(); });
 
 function points(list, size, map = disc, extra = {}) {
   const geo = new THREE.BufferGeometry()
@@ -34,6 +46,7 @@ function points(list, size, map = disc, extra = {}) {
   return new THREE.Points(geo, new THREE.PointsMaterial({ size, sizeAttenuation: false, map, vertexColors: true,
     transparent: true, depthWrite: false, alphaTest: 0.02, ...extra }));
 }
+const marker = (color) => new THREE.Sprite(new THREE.SpriteMaterial({ map: ringTex, color, transparent: true, depthTest: false, depthWrite: false }));
 
 // great circle lifted off the surface, same profile as routeGlobe's lanes
 function arcPoints(a, b, lift = 0) {
@@ -45,32 +58,30 @@ function arcPoints(a, b, lift = 0) {
 }
 const line = (pts, color, opacity) => new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
   new THREE.LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
-const along = (pts, t) => {
-  const f = Math.max(0, Math.min(1, t)) * (pts.length - 1), i = Math.min(pts.length - 2, Math.floor(f));
-  return pts[i].clone().lerp(pts[i + 1], f - i);
-};
 
+// ---- globe ----------------------------------------------------------------------------------
 function init() {
-  g = routeGlobe(el, { spin: 0.012, tilt: 0.5, lon: 62, nodes: [], arcs: [] }); // our own markers and lanes, not the demo ones
+  g = routeGlobe(el, { spin: 0.012, tilt: 0.5, lon: 62, frame: 1.26, nodes: [], arcs: [] }); // our own markers and lanes, not the demo ones
+  g.zoomOnWheel = true;
   el.prepend(g.canvas);
   tip = document.createElement("div");
   tip.className = "tip"; tip.hidden = true; el.appendChild(tip);
 
   let downAt = null;
   g.canvas.addEventListener("pointerdown", (e) => (downAt = [e.clientX, e.clientY]));
-  g.canvas.addEventListener("pointermove", (e) => pick(e));
-  g.canvas.addEventListener("pointerleave", () => { hover = null; tip.hidden = true; g.hold = false; });
+  g.canvas.addEventListener("pointermove", pick);
+  g.canvas.addEventListener("pointerleave", () => setHover(null));
   g.canvas.addEventListener("pointerup", (e) => {
     if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4) return;
-    const s = hover?.supplier;
-    if (s) filterSupplier(s.supplier_id, s.name);
+    if (hover) focus(hover.key);
   });
+  // capture, so Esc backs out of a zoomed-in location before app.js considers closing the sidebar
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && focusKey && !e.target.closest("input, textarea, select")) { e.preventDefault(); unfocus(); }
+  }, true);
   g.onFrame((dt, time) => {
-    for (const c of comets) {
-      const f = (time * 0.22 + c.phase) % 1;
-      c.obj.position.copy(along(c.pts, f * c.end));
-      c.obj.material.opacity = 0.9 * Math.sin(Math.PI * f);
-    }
+    const pulse = 1 + 0.12 * Math.sin(time * 3.2);
+    if (ring?.visible) ring.scale.setScalar(ring.userData.size * pulse);
     placeLabels();
   });
 }
@@ -89,7 +100,7 @@ function screen(local) {
 // labels follow their marker; flip left near the right edge and stack instead of overlapping
 function placeLabels() {
   const placed = [], W = el.clientWidth;
-  const shown = labels.map((l) => ({ l, p: screen(l.pos) })).filter((x) => {
+  const shown = labels.map((l) => ({ l, p: l.show ? screen(l.pos) : null })).filter((x) => {
     x.l.el.style.visibility = x.p ? "visible" : "hidden";
     return x.p;
   }).sort((a, b) => a.p.y - b.p.y);
@@ -104,112 +115,305 @@ function placeLabels() {
   }
 }
 
+const PRIORITY = { plant: 4, supplier: 3, ship: 1.5, port: 0 };
 function pick(e) {
   const r = el.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
   let best = null, bd = 14;
-  for (const p of picks) {
+  for (const p of places) {
     const s = screen(p.pos);
     if (!s) continue;
-    const d = Math.hypot(s.x - mx, s.y - my) - (p.supplier || p.plant ? 3 : 0);
+    const d = Math.hypot(s.x - mx, s.y - my) - PRIORITY[p.kind];
     if (d < bd) { bd = d; best = p; }
   }
-  hover = best;
-  g.hold = !!best;
-  g.canvas.style.cursor = best?.supplier ? "pointer" : "grab";
-  tip.hidden = !best;
-  if (best) {
-    tip.innerHTML = best.tip;
-    const right = mx > el.clientWidth - 280;
-    tip.style.left = `${right ? mx - tip.offsetWidth - 14 : mx + 14}px`;
-    tip.style.top = `${my + 12}px`;
+  setHover(best, mx, my);
+}
+
+function setHover(p, mx = 0, my = 0) {
+  hover = p;
+  g.hold = !!p || !!focusKey;
+  g.canvas.style.cursor = p ? "pointer" : "grab";
+  tip.hidden = !p;
+  if (hoverRing) hoverRing.visible = !!p && p.key !== focusKey;
+  if (!p) return;
+  hoverRing.position.copy(p.pos);
+  tip.innerHTML = tipHtml(p);
+  const W = el.clientWidth, w = tip.offsetWidth, x = mx + 16 + w > W - 8 ? mx - w - 16 : mx + 16;
+  tip.style.left = `${Math.max(8, Math.min(x, W - w - 8))}px`;
+  tip.style.top = `${Math.max(8, Math.min(my + 14, el.clientHeight - tip.offsetHeight - 8))}px`;
+}
+
+// ---- facts ----------------------------------------------------------------------------------
+const openCasesOf = (sid) => getCases().filter((c) => c.supplier_id === sid && c.state !== "closed");
+const inbound = (sid) => (data?.shipments || []).filter((s) => !s.arrived && (sid == null || s.supplier_id === sid))
+  .sort((a, b) => String(a.eta || "9").localeCompare(String(b.eta || "9")));
+const supplierName = (id) => data?.suppliers.find((s) => s.supplier_id === id)?.name || id || "Unknown supplier";
+const place = (key) => byKey.get(key);
+const worst = (list) => ["high", "medium", "low"].find((r) => list.includes(r)) || "none";
+const routeText = (s) => [s.origin, ...(s.via || []), s.destination].filter(Boolean).join(" → ");
+
+function etaLine(s, label = "ETA ") {
+  const d = daysTo(s.eta);
+  const late = s.eta_prev && s.eta_prev !== s.eta;
+  return `${label}${fmtDate(s.eta)}${d != null ? ` <span class="muted">${d < 0 ? `${-d} d ago` : d === 0 ? "today" : `in ${d} d`}</span>` : ""}${late ? ` <span class="muted">· was ${fmtDate(s.eta_prev)}</span>` : ""}`;
+}
+
+function tipHtml(p) {
+  const d = p.data;
+  if (p.kind === "supplier") {
+    const stop = openCasesOf(d.supplier_id).filter((c) => c.line_stopper).length, ins = inbound(d.supplier_id);
+    return `<div class="tt"><b>${esc(d.name)}</b><span class="rk risk-${chipLevel(d)}">${chip(d)}</span></div>
+      <div class="muted">${esc([d.city, d.country].filter(Boolean).join(", "))}${d.profile?.category ? ` · ${esc(d.profile.category)}` : ""}</div>
+      <div>${d.open_cases ? `${plural(d.open_cases, "open case")}${stop ? ` · <span class="risk-high">${stop} Line Stopper${stop === 1 ? "" : "s"}</span>` : ""}` : "No open cases"}</div>
+      <div class="muted">${ins.length ? `${plural(ins.length, "shipment")} on the way · next ETA ${fmtDate(ins[0].eta)}` : "Nothing on the way"}</div>
+      <div class="hint">Click to zoom in</div>`;
   }
+  if (p.kind === "plant") {
+    const stoppers = parts.filter((x) => x.line_stoppers.length).length, soon = parts.filter((x) => x.run_out_day && daysTo(x.run_out_day) < 14).length, ins = inbound();
+    return `<div class="tt"><b>${esc(d.name)}</b><span class="muted">${esc(d.city || "")}</span></div>
+      <div class="${stoppers ? "risk-high" : "muted"}">${plural(stoppers, "Line Stopper")}</div>
+      <div class="muted">${plural(soon, "Part")} run out within 14 days</div>
+      <div class="muted">${plural(ins.length, "shipment")} inbound${ins[0] ? ` · next ETA ${fmtDate(ins[0].eta)}` : ""}</div>
+      <div class="hint">Click to zoom in</div>`;
+  }
+  if (p.kind === "port") {
+    const n = (data.shipments || []).filter((s) => !s.arrived && [s.origin, s.destination, ...(s.via || [])].includes(d.code)).length;
+    return `<div class="tt"><b>${esc(d.name)}</b><span class="muted">${esc(d.code)} · ${esc(d.mode || "")}</span></div>
+      <div class="muted">${n ? `${plural(n, "shipment")} route${n === 1 ? "s" : ""} through here` : "No shipment routed here"}</div>
+      <div class="hint">Click to zoom in</div>`;
+  }
+  return `<div class="tt"><b>${esc(d.reference || d.shipment_id)}</b><span class="muted">${esc(words(d.status))}</span></div>
+    <div>${esc(supplierName(d.supplier_id))}</div>
+    <div class="muted">${esc([d.carrier, d.mode].filter(Boolean).join(" · "))}</div>
+    <div class="muted">${esc(routeText(d))}</div><div class="muted">${etaLine(d)}</div>
+    <div class="hint">Click to zoom in</div>`;
 }
 
-function addLabel(pos, html, cls, onClick) {
-  const d = document.createElement("button");
-  d.className = "glabel " + cls; d.innerHTML = html;
-  if (onClick) d.addEventListener("click", onClick); else d.tabIndex = -1;
-  el.appendChild(d);
-  labels.push({ el: d, pos });
+// ---- focus ----------------------------------------------------------------------------------
+function focus(key, fly = true) {
+  const p = place(key);
+  if (!p) return unfocus();
+  focusKey = key;
+  g.hold = true;
+  if (fly) g.flyTo(p.lat, p.lon, ZOOM[p.kind]);
+  ring.visible = true; ring.position.copy(p.pos); ring.userData.size = p.kind === "plant" ? 0.075 : 0.055;
+  ring.material.color.set(p.kind === "supplier" && p.data.open_cases ? RISK[p.data.risk] : ACCENT);
+  hoverRing.visible = false;
+  applyFocus();
+  dossier.hidden = false;
+  dossier.innerHTML = dossierHtml(p);
+  dossier.scrollTop = 0;
+  document.body.classList.add("zoomed");
+  document.querySelectorAll(".place").forEach((b) => b.classList.toggle("on", b.dataset.fly === key));
+  dossier.querySelector("[data-close]")?.focus({ preventScroll: true });
 }
 
-function draw(data, parts) {
+function unfocus() {
+  focusKey = null;
+  g.hold = false;
+  g.flyHome();
+  ring.visible = false;
+  applyFocus();
+  dossier.hidden = true;
+  document.body.classList.remove("zoomed");
+  document.querySelectorAll(".place.on").forEach((b) => b.classList.remove("on"));
+}
+
+// lanes and labels that do not belong to the focused location step back
+function applyFocus() {
+  const rel = focusKey ? related.get(focusKey) || new Set() : null;
+  for (const l of legs) {
+    const on = !focusKey || l.keys.has(focusKey);
+    l.obj.material.opacity = focusKey ? (on ? 0.8 : 0.05) : l.base;
+  }
+  for (const l of labels) l.show = focusKey ? l.key === focusKey || rel.has(l.key) || l.kind === "plant" : l.kind !== "port";
+  document.querySelector(".legend")?.classList.toggle("dim", !!focusKey);
+}
+
+// ---- panel ----------------------------------------------------------------------------------
+const row = (l, val) => val ? `<div class="kv"><span>${esc(l)}</span><span>${val}</span></div>` : "";
+const sec = (title, body, aside = "") => body ? `<section class="dsec"><h3>${esc(title)}${aside ? `<span class="muted">${aside}</span>` : ""}</h3>${body}</section>` : "";
+
+function shipRows(list) {
+  return list.slice(0, 8).map((s) => `<button class="drow" data-fly="h:${esc(s.shipment_id || s.reference)}">
+    <span class="a">${esc(s.reference || s.shipment_id)}<small>${esc(words(s.status))}${s.mode ? ` · ${esc(s.mode)}` : ""}</small></span>
+    <span class="b">${etaLine(s)}</span></button>`).join("") + (list.length > 8 ? `<div class="more">and ${list.length - 8} more</div>` : "");
+}
+
+function caseRows(list) {
+  return list.map((c) => `<button class="drow" data-case="${esc(c.case_id)}">
+    <span class="a">${esc(c.part_name || c.part_id || "–")}<small>${esc(TRIGGER[c.trigger_type] || words(c.trigger_type))}${c.order_number ? ` · Order ${esc(c.order_number)}` : ""}</small></span>
+    <span class="b ${c.line_stopper ? "risk-high" : ""}">${c.run_out_day ? `Run-out ${fmtDate(c.run_out_day)}` : "–"}</span></button>`).join("");
+}
+
+function head(title, sub, label, level) {
+  return `<div class="dtop"><div class="dtitle"><h2>${esc(title)}</h2>${label ? `<span class="rk risk-${level}">${esc(label)}</span>` : ""}</div>
+    <button class="icon-btn small" data-close aria-label="Close and zoom out"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div>
+    <div class="dsub">${sub}</div>`;
+}
+
+function dossierHtml(p) {
+  const d = p.data;
+  if (p.kind === "supplier") {
+    const cs = openCasesOf(d.supplier_id), pr = d.profile || {}, ins = inbound(d.supplier_id);
+    return head(d.name, esc([d.city, d.country, pr.category, pr.qualification].filter(Boolean).join(" · ")), chip(d), chipLevel(d))
+      + (cs.length ? `<button class="btn dbtn" data-filter="${esc(d.supplier_id)}">Show ${plural(cs.length, "case")} on the board</button>` : "")
+      + sec("Open cases", caseRows(cs), String(cs.length))
+      + sec("On the way", shipRows(ins), ins.length ? String(ins.length) : "")
+      + sec("Supplies", (d.supplies || []).slice(0, 6).map((c) => `<div class="drow static"><span class="a">${esc(c.name)}<small>${esc(c.component_id)}${c.primary ? " · primary source" : ""}</small></span>
+          <span class="b">${c.lead_time_days != null ? `${c.lead_time_days} d lead` : ""}<small>${money(c.unit_price, c.currency)}${c.moq ? ` · MOQ ${c.moq.toLocaleString("en-GB")}` : ""}</small></span></div>`).join(""))
+      + sec("Contact", row("Name", esc(pr.contact)) + row("Email", esc(d.email)) + row("Phone", esc(pr.phone)) + row("Language", esc(d.language)))
+      + sec("Terms", row("Currency", esc(pr.currency)) + row("Payment", esc(pr.payment_terms)) + row("Incoterm", esc(pr.incoterm)) + row("Supplier since", esc(pr.since ? pr.since.slice(0, 4) : "")))
+      + (pr.notes ? sec("Notes", `<p class="dnote">${esc(pr.notes)}</p>`) : "")
+      + `<div class="dsrc">${srcLink(d.coord_src)}</div>`;
+  }
+  if (p.kind === "plant") {
+    const stop = parts.filter((x) => x.line_stoppers.length), soon = parts.filter((x) => x.run_out_day && daysTo(x.run_out_day) < 14 && !x.line_stoppers.length);
+    const ins = inbound(), sups = (data.suppliers || []).filter((s) => s.lat != null);
+    return head(d.name, esc([d.city, "Plant"].filter(Boolean).join(" · ")), stop.length ? plural(stop.length, "Line Stopper") : soon.length ? "Parts running low" : "", stop.length ? "high" : "medium")
+      + `<div class="stats"><div><b class="${stop.length ? "risk-high" : ""}">${stop.length}</b><span>Line Stoppers</span></div>
+         <div><b class="${soon.length ? "risk-medium" : ""}">${soon.length}</b><span>Under 14 days</span></div><div><b>${ins.length}</b><span>Inbound</span></div></div>`
+      + sec("Parts closest to running out", parts.filter((x) => x.run_out_day).slice(0, 5).map((x) => {
+          const dd = daysTo(x.run_out_day), r = runOutRisk(x.run_out_day, x.line_stoppers.length > 0);
+          return `<div class="drow static"><span class="a">${esc(x.name || x.part_id)}<small>Stock ${esc(x.stock ?? "–")} · ${esc(x.daily_use ?? "–")}/day</small></span>
+            <span class="b risk-${r}">${fmtDate(x.run_out_day)}<small>${dd} d</small></span></div>`; }).join(""))
+      + sec("Inbound next", shipRows(ins.slice(0, 5)), ins.length ? String(ins.length) : "")
+      + sec("Suppliers", sups.map((s) => `<button class="drow" data-fly="s:${esc(s.supplier_id)}"><span class="a">${esc(s.name)}<small>${esc([s.city, s.country].filter(Boolean).join(", "))}</small></span>
+          <span class="b ${s.open_cases ? "risk-" + esc(s.risk) : "muted"}">${s.open_cases ? plural(s.open_cases, "case") : "–"}</span></button>`).join(""))
+      + `<div class="dsrc">${srcLink(d.src)}</div>`;
+  }
+  if (p.kind === "port") {
+    const here = (data.shipments || []).filter((s) => [s.origin, s.destination, ...(s.via || [])].includes(d.code));
+    return head(d.name, esc([d.code, d.country, d.mode].filter(Boolean).join(" · ")))
+      + sec("Shipments on routes through here", shipRows(here.filter((s) => !s.arrived)), here.length ? String(here.length) : "");
+  }
+  const carries = d.carries.map(([o, part]) => `${o}${part === "*" ? "" : ` · ${part}`}`);
+  return head(d.reference || d.shipment_id, esc([words(d.status), d.mode, d.carrier].filter(Boolean).join(" · ")), d.risk === "high" || d.risk === "medium" ? RISK_TEXT[d.risk] : "", d.risk)
+    + sec("Timing", row("ETA", etaLine(d, "")) + row("Departed", d.etd ? fmtDate(d.etd) : "") + row("Last report", d.updated_at ? fmtDate(d.updated_at) : ""))
+    + sec("Route", `<div class="route">${esc(routeText(d))}</div>`)
+    + sec("Supplier", d.supplier_id ? `<button class="drow" data-fly="s:${esc(d.supplier_id)}"><span class="a">${esc(supplierName(d.supplier_id))}</span><span class="b muted">View</span></button>` : "")
+    + sec("Carries", carries.map((c) => `<div class="drow static"><span class="a">${esc(c)}</span></div>`).join(""))
+    + (d.note ? sec("Note", `<p class="dnote">${esc(d.note)}</p>`) : "")
+    + `<div class="dsrc">${srcLink(d.src)}</div>`;
+}
+
+dossier.addEventListener("click", (e) => {
+  const t = e.target.closest("button");
+  if (!t) return;
+  if (t.dataset.close != null) unfocus();
+  else if (t.dataset.fly) focus(t.dataset.fly);
+  else if (t.dataset.case) openCase(t.dataset.case);
+  else if (t.dataset.filter) { const s = place("s:" + t.dataset.filter)?.data; if (s) filterSupplier(s.supplier_id, s.name); }
+});
+document.getElementById("places-list").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-fly]");
+  if (t) focus(t.dataset.fly);
+});
+document.getElementById("place-search").addEventListener("input", () => renderPlaces());
+
+// ---- draw -----------------------------------------------------------------------------------
+function draw() {
   if (layer) {
     g.globe.remove(layer);
     layer.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); });
   }
   labels.forEach((l) => l.el.remove());
-  layer = new THREE.Group(); picks = []; comets = []; labels = [];
+  layer = new THREE.Group(); places = []; byKey = new Map(); legs = []; labels = []; related = new Map();
   g.globe.add(layer);
+  ring = marker(ACCENT); ring.visible = false; ring.scale.setScalar(0.06); ring.renderOrder = 5;
+  hoverRing = marker("#ffffff"); hoverRing.visible = false; hoverRing.scale.setScalar(0.045); hoverRing.material.opacity = 0.7; hoverRing.renderOrder = 5;
+  layer.add(ring, hoverRing);
 
-  const sups = data.suppliers.filter((s) => s.lat != null && s.lon != null);
+  const add = (kind, id, lat, lon, color, d, alt = 1.006) => {
+    const p = { key: `${kind[0]}:${id}`, kind, lat, lon, color, data: d, pos: latLon(lat, lon, alt) };
+    places.push(p); byKey.set(p.key, p); return p;
+  };
+  const plant = data.plant, sups = data.suppliers.filter((s) => s.lat != null && s.lon != null);
   const empty = document.getElementById("plant-empty");
-  empty.hidden = !!(data.plant || sups.length);
+  empty.hidden = !!(plant || sups.length);
   empty.innerHTML = data.hint ? `<b>No data yet</b><span>${esc(data.hint)}</span>`
     : `<b>No coordinates found</b><span>No CSV under the data root has lat and lon for the plant or a Supplier.</span>`;
 
-  const plant = data.plant;
-  const sup = Object.fromEntries(data.suppliers.map((s) => [s.supplier_id, s]));
+  const pp = plant && add("plant", "plant", plant.lat, plant.lon, ACCENT, plant, 1.007);
+  const sp = Object.fromEntries(sups.map((s) => [s.supplier_id, add("supplier", s.supplier_id, s.lat, s.lon, RISK[s.open_cases ? s.risk : "none"], s)]));
+  const ports = Object.fromEntries((data.ports || []).map((x) => [x.code, add("port", x.code, x.lat, x.lon, PORT, x, 1.004)]));
+  const ships = data.shipments.filter((s) => !s.arrived && s.last_lat != null && s.last_lon != null)
+    .map((s) => add("ship", s.shipment_id || s.reference, s.last_lat, s.last_lon, s.risk === "high" || s.risk === "medium" ? RISK[s.risk] : SHIP, s, 1.01));
 
-  // Shipments: Supplier -> plant lane, coloured by the worst Part on board
-  const lanes = {};
-  for (const sh of data.shipments) {
-    const from = sup[sh.supplier_id];
-    if (!plant || from?.lat == null) continue;
-    const k = (lanes[sh.supplier_id] = (lanes[sh.supplier_id] ?? -1) + 1);
-    const pts = arcPoints(from, plant, k * 0.004);
-    const color = RISK[sh.risk] || RISK.none;
-    layer.add(line(pts, color, sh.arrived ? 0.12 : 0.32));
-    const pos = sh.arrived ? pts[pts.length - 1] : along(pts, 0.5);
-    if (!sh.arrived) {
-      const c = new THREE.Sprite(new THREE.SpriteMaterial({ map: glow, color, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
-      c.scale.setScalar(0.03); layer.add(c);
-      comets.push({ obj: c, pts, end: 1, phase: Math.random() });
+  // lanes: Supplier -> origin port -> via -> destination port -> plant, one line per leg however many shipments share it
+  const legMap = new Map();
+  const link = (a, b) => { related.get(a)?.add(b) ?? related.set(a, new Set([b])); related.get(b)?.add(a) ?? related.set(b, new Set([a])); };
+  for (const s of data.shipments) {
+    const chain = [sp[s.supplier_id], ports[s.origin], ...(s.via || []).map((c) => ports[c]), ports[s.destination], pp].filter(Boolean)
+      .filter((p, i, a) => i === 0 || (p.lat !== a[i - 1].lat || p.lon !== a[i - 1].lon));
+    if (chain.length < 2 && sp[s.supplier_id] && pp) chain.push(pp);
+    const sh = byKey.get("h:" + (s.shipment_id || s.reference));
+    const keys = [...chain.map((p) => p.key), ...(sh ? [sh.key] : [])];
+    keys.forEach((k) => keys.forEach((k2) => k !== k2 && link(k, k2)));
+    for (let i = 1; i < chain.length; i++) {
+      const [a, b] = [chain[i - 1], chain[i]], id = [a.key, b.key].sort().join("|");
+      const leg = legMap.get(id) ?? { a, b, keys: new Set(), risks: [], arrived: true };
+      keys.forEach((k) => leg.keys.add(k)); leg.risks.push(s.risk); leg.arrived &&= !!s.arrived;
+      legMap.set(id, leg);
     }
-    picks.push({ pos, supplier: from, tip: `<div class="tt"><b>${esc(sh.reference || sh.shipment_id)}</b><span class="muted">${esc(String(sh.status || "").replaceAll("_", " "))}</span></div>
-      <div>${esc(from.name)} → ${esc(plant.name)}</div>
-      <div class="muted">ETA ${fmtDate(sh.eta)}${sh.eta_prev && sh.eta_prev !== sh.eta ? ` · was ${fmtDate(sh.eta_prev)}` : ""}</div>
-      <div class="muted">${esc(sh.carries.map(([o, p]) => p === "*" ? o : `${o} · ${p}`).join(", "))}</div>
-      <div class="risk-${esc(sh.risk)}">${sh.risk === "high" ? "Carries a Line Stopper" : sh.risk === "medium" ? "Part runs out within 14 days" : ""}</div>` });
+  }
+  for (const leg of legMap.values()) {
+    const risk = worst(leg.risks), base = leg.arrived ? 0.1 : risk === "none" || risk === "low" ? 0.26 : 0.45;
+    const obj = line(arcPoints(leg.a, leg.b), risk === "none" ? SHIP : RISK[risk], base);
+    layer.add(obj); legs.push({ obj, keys: leg.keys, base });
   }
 
-  // suppliers: risk-coloured ring + label, click filters the case board
-  layer.add(points(sups.map((s) => ({ pos: latLon(s.lat, s.lon, 1.006), color: RISK[s.risk] || RISK.none })), 10));
-  for (const s of sups) {
-    const pos = latLon(s.lat, s.lon, 1.006);
-    const tipHtml = `<div class="tt"><b>${esc(s.name)}</b><span class="muted">${esc(s.city || "")} ${esc(s.country || "")}</span></div>
-      <div class="${s.open_cases ? "risk-" + esc(s.risk) : "muted"}">${s.open_cases} open case${s.open_cases === 1 ? "" : "s"}</div>
-      <div class="muted">${esc(s.email || "no email")} ${s.language ? `· ${esc(s.language)}` : ""}</div><div class="hint">Click to filter the case board</div>`;
-    picks.push({ pos, supplier: s, tip: tipHtml });
-    addLabel(pos, `${esc(s.name)}${s.open_cases ? `<span class="n risk-${esc(s.risk)}">${s.open_cases}</span>` : ""}`, "sup",
-      () => filterSupplier(s.supplier_id, s.name));
+  layer.add(points(Object.values(ports).map((p) => ({ pos: p.pos, color: p.color })), 6));
+  layer.add(points(ships.map((p) => ({ pos: p.pos, color: p.color })), 8));
+  layer.add(points(Object.values(sp).map((p) => ({ pos: p.pos, color: p.color })), 11));
+  if (pp) {
+    layer.add(points([{ pos: pp.pos, color: ACCENT }], 26, glow, { blending: THREE.AdditiveBlending }));
+    layer.add(points([{ pos: pp.pos, color: "#ffffff" }], 7));
   }
 
-  if (plant) {
-    const pos = latLon(plant.lat, plant.lon, 1.007);
-    layer.add(points([{ pos, color: ACCENT }], 22, glow, { blending: THREE.AdditiveBlending }));
-    layer.add(points([{ pos, color: "#ffffff" }], 6));
-    picks.push({ pos, plant: true, tip: `<div class="tt"><b>${esc(plant.name)}</b><span class="muted">${esc(plant.city || "")}</span></div><div class="muted">Where every Part is needed</div>` });
-    addLabel(pos, esc(plant.name), "hq");
-  }
+  const addLabel = (p, html, cls) => {
+    const d = document.createElement("button");
+    d.className = "glabel " + cls; d.innerHTML = html;
+    d.addEventListener("click", () => focus(p.key));
+    el.appendChild(d);
+    labels.push({ el: d, pos: p.pos, key: p.key, kind: p.kind, show: true });
+  };
+  Object.values(sp).forEach((p) => addLabel(p, `${esc(p.data.name)}${p.data.open_cases ? `<span class="n risk-${esc(p.data.risk)}">${p.data.open_cases}</span>` : ""}`, "sup"));
+  if (pp) addLabel(pp, esc(plant.name), "hq");
+  Object.values(ports).forEach((p) => addLabel(p, esc(p.data.name), "port")); // placed only while a related location is in focus
 
   const moving = data.shipments.filter((s) => !s.arrived).length;
-  const stoppers = parts.parts.reduce((n, p) => n + p.line_stoppers.length, 0);
-  document.getElementById("globe-head").innerHTML = `
-    <div class="gh-title">${esc(plant?.name || "Plant")}<span class="muted"> · ${fmtDate(data.today)}</span></div>
-    <div class="gh-stats"><span><b>${data.shipments.length}</b> Shipments</span><span><b>${moving}</b> on the way</span>
-      <span class="${stoppers ? "risk-high" : ""}"><b>${stoppers}</b> Line Stoppers</span>
-      <span><b>${data.suppliers.length}</b> Suppliers${sups.length < data.suppliers.length ? ` <span class="muted">(${sups.length} on the map)</span>` : ""}</span></div>`;
-  renderParts(parts);
+  const stoppers = parts.reduce((n, p) => n + p.line_stoppers.length, 0);
+  document.getElementById("globe-head").innerHTML = `<span><b>${moving}</b> on the way</span><span class="${stoppers ? "risk-high" : ""}"><b>${stoppers}</b> Line Stoppers</span>
+    <span><b>${data.suppliers.length}</b> Suppliers${sups.length < data.suppliers.length ? ` <span class="muted">(${sups.length} on the map)</span>` : ""}</span>`;
+  renderPlaces();
+  renderParts({ parts, hint: data.partsHint });
+  if (focusKey && byKey.has(focusKey)) focus(focusKey, false); else if (focusKey) unfocus(); else applyFocus();
 }
 
-function renderParts({ parts, hint }) {
+function renderPlaces() {
+  const q = document.getElementById("place-search").value.trim().toLowerCase();
+  const order = { high: 0, medium: 1, low: 2, none: 3 };
+  const lvl = (d) => d.open_cases ? (d.risk === "none" ? "low" : d.risk) : "none";
+  const match = (d) => !q || [d.name, d.city, d.country, d.supplier_id].some((x) => String(x || "").toLowerCase().includes(q));
+  const pp = places.find((p) => p.kind === "plant");
+  const sups = places.filter((p) => p.kind === "supplier" && match(p.data))
+    .sort((a, b) => order[lvl(a.data)] - order[lvl(b.data)] || a.data.name.localeCompare(b.data.name));
+  const item = (p, name, sub, dot, right) => `<button class="place ${p.key === focusKey ? "on" : ""}" data-fly="${esc(p.key)}"><i class="dot ${dot}"></i>
+    <span class="a">${esc(name)}<small>${esc(sub)}</small></span><span class="b">${right}</span></button>`;
+  const list = (pp && match(pp.data) ? item(pp, pp.data.name, [pp.data.city, "Plant"].filter(Boolean).join(" · "), "accent", "") : "")
+    + sups.map((p) => item(p, p.data.name, [p.data.city, p.data.country].filter(Boolean).join(", "), lvl(p.data),
+        p.data.open_cases ? `<span class="risk-${esc(lvl(p.data))}">${plural(p.data.open_cases, "case")}</span>` : "")).join("");
+  document.getElementById("places-list").innerHTML = list
+    || `<div class="note">${q ? "Nothing matches that search." : "No locations with coordinates yet."}</div>`;
+}
+
+function renderParts({ parts: list, hint }) {
   const box = document.getElementById("stock");
-  if (!parts.length) { box.innerHTML = `<div class="note">${esc(hint || "No Parts yet.")}</div>`; return; }
-  const days = parts.map((p) => daysTo(p.run_out_day)).filter((d) => d != null);
+  if (!list.length) { box.innerHTML = `<div class="note">${esc(hint || "No Parts yet.")}</div>`; return; }
+  const days = list.map((p) => daysTo(p.run_out_day)).filter((d) => d != null);
   const max = Math.min(60, Math.max(14, ...days));
   const pct = (x) => `${Math.max(2, Math.min(100, (x / max) * 100))}%`;
-  box.innerHTML = (hint ? `<div class="note">${esc(hint)}</div>` : "") + parts.map((p) => {
+  box.innerHTML = (hint ? `<div class="note">${esc(hint)}</div>` : "") + list.map((p) => {
     const d = daysTo(p.run_out_day), stop = p.line_stoppers.length > 0, risk = runOutRisk(p.run_out_day, stop);
     const why = p.line_stoppers.map((s) => `Order ${s.order_number} expected ${s.expected_arrival}`).join("; ");
     return `<div class="bar" title="${esc(p.part_id)} · Stock ${esc(p.stock ?? "–")} · use ${esc(p.daily_use ?? "–")}/day${why ? ` · ${esc(why)}` : ""}${p.note ? ` · ${esc(p.note)}` : ""}">
@@ -222,10 +426,13 @@ function renderParts({ parts, hint }) {
 
 export async function show() {
   if (!g) init();
-  try { const [p, parts] = await Promise.all([api("/api/plant"), api("/api/parts")]); draw(p, parts); }
-  catch (e) {
+  try {
+    const [p, pt] = await Promise.all([api("/api/plant"), api("/api/parts")]);
+    data = p; parts = pt.parts || []; data.partsHint = pt.hint;
+    draw();
+  } catch (e) {
     const empty = document.getElementById("plant-empty");
     empty.hidden = false;
-    empty.innerHTML = `<b>Could not load the plant</b><span>${esc(e.message)}</span>`;
+    empty.innerHTML = `<b>Could not load the globe</b><span>${esc(e.message)}</span>`;
   }
 }
