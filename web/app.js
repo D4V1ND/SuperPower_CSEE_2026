@@ -666,13 +666,13 @@ function needCard(n) {
       <div class="qrow"><input name="answer" placeholder="Your answer" autocomplete="off"><button class="btn primary">Send answer</button></div></form>`).join("")
       || `<p class="dnote">The agent is waiting on you. Open the case to see why.</p>`;
   } else if (!e) {
-    body = `<p class="dnote">The agent is waiting on you. Open the case to see why.</p>`;
+    body = `<p class="dnote">${esc(n.note || "The agent is waiting on you. Open the case to see why.")}</p>`;
   } else {
     body = `${e?.brief ? `<p class="brief">${esc(clamp(e.brief, 520))}</p>` : ""}
       ${(e?.options || []).map((o) => `<button class="opt ${o.key === e.recommended ? "rec" : ""}" data-do="decide" data-opt="${esc(o.key)}"><b>${esc(o.label)}</b>${o.key === e.recommended ? `<span class="tagr">Agent recommends</span>` : ""}<span>${esc(o.consequence)}</span></button>`).join("")}
-      ${e?.asked ? `<div class="muted owner">Emailed to ${esc(e.asked)}: their reply decides, or pick an option here</div>`
-        : e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
+      ${!n.asked && e?.owner ? `<div class="muted owner">Needs ${esc(label(e.owner))}${e.reason ? ` · ${esc(label(e.reason))}` : ""}</div>` : ""}`;
   }
+  if (n.asked) body += `<div class="muted owner">Emailed to ${esc(n.asked)}: their reply acts on it, or act here</div>`;
   return `<article class="need ${k.tone}" data-case="${esc(n.case_id)}">
     <header><span class="kind">${k.title}</span><span class="when">${n.since ? ago(n.since) : ""}</span></header>
     <h3>${esc(n.supplier_name || n.supplier_id)}<span class="sep">/</span><span class="part">${esc(n.part_name || "")}</span></h3>

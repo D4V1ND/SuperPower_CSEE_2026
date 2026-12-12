@@ -80,12 +80,13 @@ def read_inbox_every(seconds: float) -> None:
             if out["stored"]:
                 print("inbox:", [(m["case_id"], m["category"], m["state"]) for m in out["stored"]], flush=True)
             if os.environ.get("ASK_COLLEAGUES", "1") != "0":
-                answered = colleagues.read_answers(tm.case_db, out["unmatched"], DATA_ROOT, apply_decision)
+                answered = colleagues.read_answers(tm.case_db, out["unmatched"], DATA_ROOT,
+                                                   lambda *a, tm=tm: apply_reply(tm, *a))
                 # ponytail: mail to colleagues skips the agent's mail review (it is built from the escalation, not
                 # written freely); route it through tm.outbox if that review should see internal mail too.
                 raw = getattr(tm.outbox, "inner", tm.outbox)
-                asked = colleagues.ask_open_escalations(tm.case_db, raw, tm.config["mail"]["sender"], DATA_ROOT,
-                                                        signoff=tm.config["mail"]["signature"] or tm.config["mail"]["sender"])
+                asked = colleagues.ask_open(tm.case_db, raw, tm.config["mail"]["sender"], DATA_ROOT, claims=tm.claims_db,
+                                            signoff=tm.config["mail"]["signature"] or tm.config["mail"]["sender"])
                 if answered or asked:
                     print("colleagues:", {"asked": asked, "answered": answered}, flush=True)
             tm.case_db.execute("create table if not exists auto_run (case_id text primary key)")
@@ -387,17 +388,23 @@ def approve(case_id: str, body: dict = Body(default={})):
     draft = draft_of(con, cs.get_case(con, case_id))
     if not draft:
         raise HTTPException(404, "no draft waiting for approval")
-    from agent_factory.runner import make_manager
-    from toolkit.core import ToolContext, ToolError
-    from toolkit.tools.actions import approve_draft
-    tm = make_manager()
-    ctx = ToolContext(case_id=case_id, claims_db=tm.claims_db, case_db=tm.case_db, config=tm.config,
-                      now=tm.clock, outbox=tm.outbox)
+    from toolkit.core import ToolError
     try:
-        ref = approve_draft(ctx, draft["message_id"], _who(body))
+        ref = _approve(None, case_id, draft["message_id"], _who(body))
     except ToolError as e:
         raise HTTPException(409, e.message)
     return {"ok": True, "status": ref.status, "message_id": ref.message_id}
+
+
+def _approve(tm, case_id: str, message_id: str, who: str):
+    """Send a held draft; approve_draft re-runs the send-time checks (financial guard, sender, Supplier)."""
+    from agent_factory.runner import make_manager
+    from toolkit.core import ToolContext
+    from toolkit.tools.actions import approve_draft
+    tm = tm or make_manager()
+    ctx = ToolContext(case_id=case_id, claims_db=tm.claims_db, case_db=tm.case_db, config=tm.config,
+                      now=tm.clock, outbox=tm.outbox)
+    return approve_draft(ctx, message_id, who)
 
 
 def _take(con, case: dict, who: str, note: str) -> dict:
@@ -469,6 +476,44 @@ def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
 
 
 ALT_SOURCING = re.compile(r"alternat|sourcing|other supplier|second source|backup supplier|\brfq\b|quot", re.I)
+
+
+def apply_reply(tm, con, case: dict, p: dict, text: str, who: str) -> Optional[str]:
+    """A colleague's emailed reply to what the case waits on (colleagues.pending). Returns what it did, or None when the
+    reply is unclear and the case waits for a person in the app."""
+    cid = case["case_id"]
+    if p["kind"] == "question":
+        if not text:
+            return None
+        cs.answer_question(con, cid, p["key"], text)
+        cs.audit_write(con, actor=f"human:{who}", case_id=cid, tool="answer_question", decision="answered",
+                       input={"qid": p["key"], "note": text})
+        if not any(q["status"] == "open" for q in cs.list_questions(con, cid)):
+            cs.transition(con, cid, "reply_received", actor=f"human:{who}", note=f"{who} answered", tool="colleague_answer")
+        return "answered"
+    k = colleagues.choice(text, p["options"])
+    if p["kind"] == "pause" and not k and text:   # free words on a pause are directions for the agent
+        k = "close" if re.match(r"\W*close\b", text, re.I) else "continue"
+    if not k:
+        return None
+    opt = next(o for o in p["options"] if o["key"] == k)
+    if p["kind"] == "escalation":
+        apply_decision(con, case, p["row"], opt, who)
+    elif k == "approve":
+        from toolkit.core import ToolError
+        try:
+            _approve(tm, cid, p["key"], who)
+        except ToolError as e:   # the send-time checks still apply; the draft waits in the app
+            return f"approve blocked: {e.message}"[:120]
+    elif k == "close":
+        cs.transition(con, cid, "closed", actor=f"human:{who}", outcome="resolved_by_human",
+                      note=f"{who} closed it by email", tool="colleague_answer")
+    else:   # rewrite a draft, or go on after a pause: the agent reads the words as an answered question next run
+        q = cs.add_question(con, cid, f"{p['title']}: {p['text'][:400]}")
+        cs.answer_question(con, cid, q["qid"], text)
+        cs.transition(con, cid, "reply_received", actor=f"human:{who}", note=f"{who} by email: {opt['label']}",
+                      tool="colleague_answer")
+    return k
 
 
 @app.post("/api/cases/{case_id}/close")
@@ -548,14 +593,12 @@ def inbox(limit: int = 40):
         elif kind == "question":
             item["questions"] = [{"qid": q["qid"], "text": q["text"]} for q in cs.list_questions(con, c["case_id"]) if q["status"] == "open"]
         pa = c.get("pending_action") if isinstance(c.get("pending_action"), dict) else {}
+        item["asked"], item["note"] = colleagues.asked(con, c, DATA_ROOT), pa.get("escalation") or pa.get("reason")
         e = con.execute("select * from escalation where escalation_id=?", (pa.get("escalation_id"),)).fetchone() if pa.get("escalation_id") else None
         if e:   # a commitment or a Supplier switch waits here with the agent's brief; no draft is held
             e = dict(e)
             item["escalation"] = {"reason": e["reason"], "brief": e["brief"], "owner": e["owner"], "recommended": e["recommended"],
                                   "options": _json(e["options"]) or [], "flags": _json(e["flags"]) or []}
-            ask = con.execute("select supplier_id from message where idempotency_key=?", (f"{e['escalation_id']}:ask",)).fetchone()
-            who = {c["email"]: c for c in colleagues.contacts(DATA_ROOT)}.get(ask[0][len(colleagues.TAG):]) if ask else None
-            item["escalation"]["asked"] = f"{who['name']}, {who['role']}" if who else None
         needs.append(item)
     needs.sort(key=lambda n: (not n["line_stopper"], n["run_out_day"] or n["need_date"] or "9999", n["case_id"]))
 
