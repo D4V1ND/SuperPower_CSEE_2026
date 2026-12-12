@@ -18,14 +18,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-load_dotenv()   # before the imports below read the environment (DATA_ROOT, CLAIMS_DB, OPENAI_API_KEY, SMTP_*)
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")   # before the imports below read the environment (DATA_ROOT, CLAIMS_DB, OPENAI_API_KEY, SMTP_*)
 
 from data_factory import backend
 
@@ -36,7 +35,6 @@ from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
 
 ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT / ".env")  # the agents (OpenAI SDK) and the mail transport read their keys from os.environ
 CLAIMS_DB = data_path("CLAIMS_DB", "data/served.sqlite")
 CASE_DB = data_path("CASE_DB", "data/cases.sqlite")
 SESSION_LOG = data_path("SESSION_LOG", "logs/sessions.jsonl")

@@ -366,10 +366,9 @@ document.getElementById("places-list").addEventListener("click", (e) => {
 export function enterDash() {
   if (!g) return;
   if (focusKey) unfocus();
-  setHover(null);
-  g.kick?.(5);
+  setHover(null);   // no spin impulse here: a whip spin on top of the fade read as the globe shaking
 }
-export function leaveDash() { g?.kick?.(-4); }
+export function leaveDash() {}
 export function home() { if (focusKey) unfocus(); }
 export const isZoomed = () => !!focusKey || !!g?.isZoomed?.();
 document.getElementById("place-search").addEventListener("input", () => renderPlaces());
