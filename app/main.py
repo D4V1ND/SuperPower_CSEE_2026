@@ -11,6 +11,8 @@ load_dotenv()
 
 import csv
 import os
+import threading
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +21,9 @@ from typing import Optional
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import backend
 
 from data_factory.models import (
     TRANSITIONS, CaseState, OrderLine, Person, Shipment, StockCover, Supplier,
@@ -28,7 +33,42 @@ from data_factory.store import Store
 ROOT = Path(__file__).resolve().parent.parent
 DATA_ROOT = Path(os.environ.get("DATA_ROOT", ROOT / "data" / "acme"))
 store = Store(os.environ.get("SUPERPOWER_DB", "superpower.db"))
-app = FastAPI(title="SuperPower")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Serve the data pipeline's last run at once, then rebuild it every few minutes (0 = never)."""
+    minutes = float(os.environ.get("PIPELINE_REFRESH_MINUTES", "5"))
+    if (backend.DATA / "claims.sqlite").exists():
+        backend.publish()
+    if minutes > 0:
+        threading.Thread(target=backend.refresh_every, args=(minutes,), daemon=True).start()
+    yield
+
+
+app = FastAPI(title="SuperPower", lifespan=lifespan)
+
+# Data pipeline (pipeline.py, radar.py via backend.py): read from data/served.sqlite.
+app.get("/api/radar")(backend.run_out_days)
+app.get("/api/chase")(backend.chase_list)
+app.get("/api/conflicts")(backend.conflicts)
+app.get("/api/needs-a-look")(backend.needs_a_look)
+app.get("/api/data-sources")(backend.data_sources)
+
+
+class Answer(BaseModel):
+    id: str
+    answer: str
+
+
+@app.post("/api/answers")
+def answer(a: Answer):
+    """A person's answer to an open question from /api/needs-a-look; a new pipeline run starts at once."""
+    try:
+        backend.answer_question(a.id, a.answer)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    return {"saved": True}
 
 CLOSED = {CaseState.resolved.value}
 

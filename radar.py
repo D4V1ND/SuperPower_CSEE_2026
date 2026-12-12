@@ -18,6 +18,8 @@ import pipeline
 
 WORKDAYS = 5  # ponytail: Mon-Fri production, no holidays; read both from the Production Plan once one states them
 HORIZON = 180  # production days to look ahead
+OPEN_LINE = ["order_number", "part_id", "supplier_id", "quantity", "order_date", "requested_date", "promised_date",
+             "shipment", "expected", "arrives", "evidence"]
 
 
 class BuiltIn(BaseModel):
@@ -102,6 +104,7 @@ def built_in_parts(con, out, candidates, parts, bom, gaps):
             hosts = sorted({pt for pr, pt, *_ in bom if pr in products} - {p, guess})
             q = pipeline.Question(object="part", field="built_into", raw=p, question=dec["question"],
                                   options=[*([guess] if guess in parts else []), *hosts, "bought on its own"])
+            dec["options"] = q.options  # so the Needs-a-Look List can ask it too
             if a := pipeline.ask_person(q, p):
                 dec["answer"], dec["by"] = a, "person"
         if "ai" in dec:
@@ -195,6 +198,7 @@ def radar(out=pipeline.DATA):
     ordered = pick(totals.values(), pair, "quantity", min, conflicts)
     # State per (order, part), from the newest file that states one: open while any of its lines there is open.
     state = pick(lines, pair, "status", lambda v: "open" if "open" in v else sorted(v)[0], [])
+    open_lines = []  # what the Supplier Chaser works from; arrives null + expected set = overdue with no new date
     for (order, part), total in ordered.items():
         same = [c for c in lines if pair(c) == (order, part)]
         top = max(when(c) for c in same)  # the newest file's lines; cancelled and netted-out lines carry no date
@@ -209,23 +213,34 @@ def radar(out=pipeline.DATA):
         if s != "open":
             notes.setdefault(part, []).append(f"order {order}: {qty:g} {s.replace('_', ' ')}, not counted")
             continue
+        last = max((c for c in live if c["promised_date"] or c["requested_date"]),  # each line: its promise, else request
+                   key=lambda c: c["promised_date"] or c["requested_date"], default=None)
         on = sorted((date.fromisoformat(eta), ref) for ref, eta in ship["eta"].items()
                     if {(order, part), (order, "*")} & set(map(tuple, json.loads(ship["carries"].get(ref) or "[]"))))
+        arrive = None
         if on:  # on several shipments in unknown parts: all on the last one, the cautious reading
-            arrive, how = max(on[-1][0], start), f"shipment {on[-1][1]}"  # at the port or late: next production day
+            expected = on[-1][0]
+            arrive, how = max(expected, start), f"shipment {on[-1][1]}"  # at the port or late: next production day
             if len(on) > 1:
                 notes.setdefault(part, []).append(f"order {order} also on {', '.join(f'{r} ({d})' for d, r in on[:-1])}: "
                                                   f"split unknown, all counted on {on[-1][1]}")
         else:
-            last = max((c for c in live if c["promised_date"] or c["requested_date"]),  # each line: its promise, else request
-                       key=lambda c: c["promised_date"] or c["requested_date"], default=None)
             due = last and (last["promised_date"] or last["requested_date"])
-            if not due or date.fromisoformat(due) <= as_of:
+            expected = due and date.fromisoformat(due)
+            if not due or expected <= as_of:
                 notes.setdefault(part, []).append(f"order {order}: {qty:g} overdue with no new date, not counted")
-                continue
-            arrive = max(date.fromisoformat(due), start)
-            how = "promised date" if last["promised_date"] else "requested date, not confirmed by the supplier"
-        incoming.setdefault(part, []).append((arrive, qty, f"order {order} ({how})"))
+            else:
+                arrive = max(expected, start)
+                how = "promised date" if last["promised_date"] else "requested date, not confirmed by the supplier"
+        if arrive:
+            incoming.setdefault(part, []).append((arrive, qty, f"order {order} ({how})"))
+        line = last or next(iter(live), None)
+        open_lines.append({"order_number": order, "part_id": part, "quantity": qty,
+                           "supplier_id": next((c["supplier_id"] for c in live + same if c["supplier_id"]), None),
+                           **{k: line and line[k] for k in ("order_date", "requested_date", "promised_date")},
+                           "shipment": on[-1][1] if on else None, "expected": expected and expected.isoformat(),
+                           "arrives": arrive and arrive.isoformat(),
+                           "evidence": json.dumps([f"{c['src_file']} row {c['src_row']}" for c in live])})
 
     # Built-in Parts: used, never ordered or received. Not judged while order or receipt data is missing.
     bought = {c["part_id"] for c in lines} | {c["part_id"] for c in load(con, "goods_receipt")}
@@ -279,6 +294,9 @@ def radar(out=pipeline.DATA):
     con.execute("drop table if exists conflicts")
     con.execute("create table conflicts (fact, used, claims)")
     con.executemany("insert into conflicts values (?,?,?)", [(c["fact"], str(c["used"]), json.dumps(c["claims"])) for c in conflicts])
+    con.execute("drop table if exists open_lines")
+    con.execute(f"create table open_lines ({', '.join(OPEN_LINE)})")
+    con.executemany(f"insert into open_lines values ({', '.join(':' + k for k in OPEN_LINE)})", open_lines)
     con.commit()
     con.close()
     return as_of, start, results, conflicts
