@@ -142,3 +142,55 @@ Anything financially related always needs a human in the loop. No numeric auto-a
 - doc 02: tolerances only detect and flag differences; they never allow acceptance.
 - doc 04: a confirmation closes a case only if price and quantity match exactly; only the date has a tolerance.
 Still placeholders: chase cap (2) and RFQ cap (5). Still open: who receives approvals vs escalations.
+
+# Build phase (branch `toolkit-implementation`, option 2: fresh `toolkit/` package)
+Five build agents, see `BUILD_PLAN.md`. Ownership: 1 core, 2 manager, 3 data tools, 4 cases and actions, 5 MCP and demo.
+
+### Build round 1: agent 1 (core), done
+`toolkit/__init__.py`, `core.py`, `config.py`, `config/acme.yaml`, `transport.py`, `tests/toolkit/test_core.py` (12 passed). `ToolContext(case_id, claims_db, case_db, config, now, outbox, idempotency_key, agent_id, round)`; `Tool.call(ctx, raw)` never raises; Registry get/list/schema_for/openai_for; `build_registry(modules=None, strict=False)` over state, judgment, cases, actions. Config raises `ConfigMissing` rather than defaulting; no auto-accept keys. Transport: `MailTransport` protocol, `DryRunTransport`, `InMemoryTransport` with `.sent` and `.inject`, case token helpers.
+Deviations from docs: module list uses `cases` not `memory` (layer `memory` still allowed); `round` added to ToolContext.
+Open: strict whole-registry test (get_order_line and send_email present) belongs in the integration round; the inbox poller belongs to agents 4 and 5.
+
+### Build round 1: stall of agents 2, 3, 4, 5
+The watchdog stopped agents 2, 3, 4 and 5 after 10 minutes without output (not a code error). On disk at that point: `manager.py`, `policy.py`, `bundles.yaml` (agent 2); `data.py`, `tools/state.py`, `tests/toolkit/fixtures.py` (agent 3); `casestore.py` (agent 4); nothing from agent 5. All four were resumed with the instruction to work in small steps and write files incrementally.
+Agent 5's result carried an "unreviewed work" warning; it wrote no files then, and its text contained no instruction beyond its own to-do list.
+
+### Build round 1: agent 2 (manager), done
+`manager.py`, `policy.py`, `bundles.yaml` (top-level `triggers:` and `bundles:`; six bundles, `financial: human`, chase cap 2, RFQ cap 5), `tests/toolkit/test_manager.py`: 31 tests pass with a fake registry (one test per gate, combine, switch, idempotency, vertical slice).
+API: `build_manager(claims_db, case_db, transport=None, config=None, clock=None, registry=None, bundles_path=None)`; `get_bundle(name | "a+b" | list)`; `call(bundle, tool, args, case_id, agent_id)` never raises; `switch(case, classification, event)` returns a bundle name, None or `ESCALATE`; `bundle_for_trigger(trigger_type, has_promised_date)`. Error codes: `not_allowed`, `unknown_supplier`, `needs_approval`.
+Deviations: idempotency `round` = followup_attempts + 1 (not messages sent + 1) so a retry after a successful send still dedups; combined bundle names follow YAML order; chase cap counts outbound `message` rows with status sent; evidence-present check is left to the tools.
+Assumptions to reconcile in round 2: case_db tables `"case"`, `message`, `case_candidate` (agent 4's schema must match); manager creates `audit_log` and `tool_idem` if missing (column names vs doc 04); the manager reads `config["registered_senders"]` but agent 1's config only has `mail.sender`.
+
+### Build round 1: agent 3 (data tools), done
+`data.py`, `tools/state.py` (13 read tools), `tools/judgment.py` (5 tools), `tests/toolkit/fixtures.py`, `test_state.py`, `test_judgment.py`: 24 passed. Fixture: `build_fixture_db()` (sqlite Row factory), `TODAY=2026-03-02`, `NOW`, `JUDGMENT_CONFIG`; demo case PO-100 / P-1001 / S-1, a Line Stopper with no confirmation row.
+Deviations: core requires BaseModel returns, so lists and optionals are wrapped (`{items, truncated}`, `{found, supplier|stock|run_out}`, `{items, unreachable}`). Local replacements for the missing radar functions: `data.workdays_between`, `data.net_ordered`, `data.run_out_with` (simplified: uses order_state.due_date, ignores shipments). `check_quantity` skips UNCONFIRMED once anything was received. `evaluate_offer` treats an unstated dimension as BETTER_OR_EQUAL, so a price-only notice gets time = BETTER_OR_EQUAL.
+Extra columns data.py reads beyond doc 01: `confirmed_*` on order_state, `receipt_state`, `data_gaps`, `has_conflict` on agreed_terms and stock, `quantity` on shipment_state. Missing tables read as empty.
+Open: nothing run against the real claims.sqlite; agent 5 was not told the tool signatures (orchestrator to relay).
+
+### Build round 1: agent 4 (cases and actions), done
+`casestore.py`, `tools/cases.py` (10 tools), `tools/actions.py` (5 tools), `test_cases.py`, `test_actions.py`: 41 passed. Mail only through `ctx.outbox` (dry-run and in-memory transports in tests).
+System functions: `connect`, `case_open`, `case_append_inbound`, `followup_tick`, `audit_write`, `transition`, `finalize_classification`, `verify_confirms`, `acquire_run_lock` / `release_run_lock`, `actions.approve_draft` / `reject_draft`. Error mapping: illegal transition and caps are `not_allowed`; financial guard is `needs_approval`.
+Deviations: `send_rfq` returns `RfqResult{refs}`; templates are Python dicts (en, de) not `.j2` (jinja not installed); `message` gained `thread_id`, `template`, `idempotency_key`; `case` gained `wake_reason`; new `escalation` and `run_lock` tables; `awaiting_human` also reachable from `awaiting_reply`; price decrease = `changed_conditions` with no flag plus info note; a confirmation missing price, quantity or date becomes `question_or_partial` with `needs_human`; business hours fall back to UTC because no tzdata on this machine.
+Open: config keys `followup.max_attempts`, `classification.min_confidence`, `approval.default_owner`, `registered_senders` are not in `acme.yaml` yet (defaults used). Agents 1 to 3 were not messaged.
+
+## Orchestrator review after build round 1
+Full suite `tests/toolkit`: 116 passed, 2 failed (agent 5's MCP tests, still in progress).
+Seam found: tools take `case_id` as an input, so the schema shown to the agent over MCP requires it, though the case is already bound by the connection URL. Decision: the manager strips ctx-bound fields (`case_id`, `agent_id`) from the agent-facing schema and injects `case_id` itself; a different case_id from the agent is rejected with `not_allowed`.
+Second seam: config keys. Agent 4 reads `followup.max_attempts`, `classification.min_confidence`, `approval.default_owner`, `registered_senders`; the manager reads `config["registered_senders"]`; `acme.yaml` has only `mail.sender`. Decision: agent 1 adds the keys, `registered_senders` is a list.
+
+### Build round 2: agent 2 (manager), done
+`Bundle.schemas()` and `ToolSpec.to_mcp()` strip `case_id` and `agent_id` from the agent-facing schema; `call()` sets both from its own arguments, and a different case_id or agent_id from the agent gives `not_allowed` (gate `bundle_membership`). 2 new tests, 33 pass. Agent 1 was asked to add `registered_senders` (list), `followup {after_hours, max_attempts: 2}`, `classification.min_confidence 0.7`, `approval.default_owner` to `acme.yaml` and `load_config()`.
+
+### Build round 2: agent 1 (core), done
+Config keys added at agent 2's request: `registered_senders` (list), `registered_sender` (first with "@"), `followup {after_hours: [24, 24], max_attempts: 2}`, `classification {min_confidence: 0.7}`, `approval {default_owner: senior_buyer}`. No auto-accept keys. Suite after this: 119 passed, 1 failed (`test_mcp_and_inproc_produce_same_log`: over MCP `check_price` reports missing `part_id`, `supplier_id`; agent 5's test, in progress).
+
+### Build round 2: agent 5 (MCP and demo), done
+`mcp_server.py`, `runner.py`, `session_log.py`, `tail_sessions.py`, `demo.py`, `SPIKE.md`, `requirements.txt` (pins from `.venv`), `test_mcp.py`, `test_integration.py`: 10 passed. Run `python -m toolkit.demo [--transport mcp]` and `python -m toolkit.tail_sessions`.
+Spike verified (SPIKE.md): low-level `Server.streamable_http_app(streamable_http_path="/", stateless_http=True, json_response=True)` works with explicit registry schemas and with `MCPServerStreamableHttp`; handlers can read `ctx.request.headers` and the URL path; unknown paths and bundles give 404; error results come back as results, not exceptions.
+Deviations from doc 07: ONE Server and session manager serves all `/bundles/{b}/cases/{c}/mcp` URLs (path from `scope["root_path"]`), not one app per (bundle, case), because lazy app creation fails with a cancel-scope error. `tm.call` returns a dict; `session_log.status_of` maps it to the doc's status names. FunctionTool needs `strict_json_schema=False`. The Agents SDK validates required parameters client-side.
+Open: demo uses a scripted agent only, so real-LLM runs are unverified, as is `tools/list_changed`; no mid-case reconnect factory yet (the demo calls `tm.switch` itself); the demo advances the clock one day to clear the supplier min-gap gate.
+
+## Orchestrator verification (after all five)
+`pytest tests/toolkit`: 120 passed. `python -m toolkit.demo` and `--transport mcp` both run the scenario: Line Stopper without confirmation, `confirmation_chase`, one chase (duplicate deduplicated), `send_rfq` refused as not in bundle, reply with higher price, switch to `price_guard`, price restatement sent, `accept` refused by the financial gate, `escalate_to_human`, case ends `awaiting_human`. Same tool and status lines in both transports.
+Checked: no tokens or keys in code, tests or docs; no real network or mail calls (dry-run transport only).
+Not verified: any run with a real LLM; the real `claims.sqlite` (resolved tables do not exist there yet); business-hours timezone (no tzdata here, falls back to UTC).

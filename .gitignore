@@ -5,3 +5,6 @@ slides/
 .env
 __pycache__/
 .venv/
+
+# Demo session logs (generated)
+logs/
