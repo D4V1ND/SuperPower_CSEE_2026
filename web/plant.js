@@ -2,11 +2,11 @@
 // The plant, every Supplier with known coordinates, and each Shipment on its Supplier -> plant lane. Shipments
 // carry an ETA but no position, so the lane is drawn whole and the comet only says "on its way".
 import * as THREE from "three";
-import { nightEarth, latLon } from "../globes/globes.js";
+import { routeGlobe, latLon } from "../globes/globes.js";
 import { api, filterSupplier, runOutRisk, daysTo } from "./app.js";
 
-const RISK = { high: "#f0545c", medium: "#e3a23b", low: "#c9d1e0", none: "#5d6575" };
-const ACCENT = "#7b8cff";
+const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e6dcee", none: "#6f6779" }; // same values as style.css
+const ACCENT = "#ffcda7";
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const fmtDate = (iso) => iso ? new Date(iso + "T12:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "–";
 
@@ -51,7 +51,7 @@ const along = (pts, t) => {
 };
 
 function init() {
-  g = nightEarth(el, { spin: 0.012, tilt: 0.5, lon: 62 });
+  g = routeGlobe(el, { spin: 0.012, tilt: 0.5, lon: 62, nodes: [], arcs: [] }); // our own markers and lanes, not the demo ones
   el.prepend(g.canvas);
   tip = document.createElement("div");
   tip.className = "tip"; tip.hidden = true; el.appendChild(tip);

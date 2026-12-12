@@ -19,7 +19,7 @@ const VIEWS = {
 };
 
 const ui = { cases: null, error: null, view: "active", selected: null, cursor: null, supplier: null,
-  meta: { today: null, hints: [], max_attempts: null }, plantLoaded: false, justSent: false, tab: "detail" };
+  meta: { today: null, hints: [], max_attempts: null }, plantLoaded: false, justSent: false, fresh: false, tab: "detail" };
 
 export async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
@@ -218,6 +218,7 @@ function detailSkeleton() {
 async function openCase(id) {
   const first = ui.selected !== id;
   ui.selected = id; ui.cursor = id;
+  if (first) ui.fresh = true; // the detail card animates in only when a different case opens
   showTab("detail");
   renderBoard();
   if (first) $("#detail").innerHTML = detailSkeleton();
@@ -239,10 +240,10 @@ function renderDetail(d) {
   const newestOut = [...messages].reverse().find((m) => m.direction === "out" && m.status !== "draft")?.message_id;
   const openQs = questions.filter((q) => q.status === "open");
 
-  $("#detail").innerHTML = `<div class="detail">
+  $("#detail").innerHTML = `<div class="detail ${ui.fresh ? "enter" : ""}">
     <header class="d-head">
       <div class="crumbs">${c.order_number ? `Order ${esc(c.order_number)}${c.line_number ? `/${esc(c.line_number)}` : ""} · ` : ""}${rank ? `Chase Priority #${rank} · ` : ""}${esc(c.case_id)} · ${esc(label(c.bundle))}</div>
-      <h1>${esc(s?.name || c.supplier_id)}<span class="sep">/</span><span class="part">${esc(c.part_name || c.part_id || "")}</span></h1>
+      <h2>${esc(s?.name || c.supplier_id)}<span class="sep">/</span><span class="part">${esc(c.part_name || c.part_id || "")}</span></h2>
       <div class="meta">${triggerChip(c)}${stateTag(c)}${tries(c.followup_attempts)}
         ${c.next_check_at ? `<span class="muted">next check ${fmtTime(c.next_check_at)}</span>` : ""}
         ${c.need_date ? `<span class="muted">needed by ${fmtDate(c.need_date)}</span>` : ""}</div>
@@ -316,7 +317,7 @@ function renderDetail(d) {
       return `<li class="tr-${esc(e.kind)} ${e.actor?.startsWith("human") ? "tr-human" : ""} ${e.error ? "tr-err" : ""}"><span class="t">${fmtTime(e.ts)}</span><span class="k">${esc(t.k)}</span><span class="d">${t.d}</span></li>`;
     }).join("")}</ol>` : empty("The agent has not worked on this case yet."))}
   </div>`;
-  ui.justSent = false;
+  ui.justSent = ui.fresh = false;
 }
 
 $("#detail").addEventListener("submit", async (e) => {
@@ -366,7 +367,7 @@ async function loadData() {
   const tables = Object.entries(d.tables);
   const claimCell = (x) => x.file ? srcLink(x, `${x.value} · ${x.file} row ${x.row}`) : `<span>${esc(x.value)}</span>`;
   box.innerHTML = `<div class="detail">
-    <header class="d-head"><div class="crumbs">Data Sources</div><h1>Data health check</h1>
+    <header class="d-head"><div class="crumbs">Data Sources</div><h2>Data health check</h2>
       <div class="meta muted">What we read from the Customer's Source Files, where sources disagree, and what waits for a person.</div></header>
     ${d.hint ? `<div class="alert soft">${hintHtml(d.hint)}</div>` : ""}
     ${tables.length ? section("Claims", null, `<div class="facts">${tables.map(([k, v]) => fact(sentence(k), num(v), v ? "" : "bad")).join("")}</div>`) : ""}
