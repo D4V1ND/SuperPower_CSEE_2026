@@ -86,10 +86,10 @@ function renderAttention() {
   const tile = (k, sub, tone = "") => `<button class="tile ${tone} ${ui.view === k ? "on" : ""} ${n[k] ? "" : "zero"}" data-view="${k}" title="${VIEWS[k].title}">
       <span class="n">${ui.cases ? n[k] : "–"}</span><span class="l">${VIEWS[k].title}</span><span class="ls">${VIEWS[k].short}</span><span class="s">${sub}</span></button>`;
   $("#attention").innerHTML =
+    tile("active", `${n.closed} closed`) +
     tile("drafts", "Waiting for your OK to send", n.drafts ? "accent" : "") +
     tile("human", "Questions and escalations", n.human ? "warn" : "") +
-    tile("stoppers", "Arrive after the Run-out Day", n.stoppers ? "high" : "") +
-    tile("active", `${n.closed} closed`);
+    tile("stoppers", "Arrive after the Run-out Day", n.stoppers ? "high" : "");
 }
 
 function visibleRows() {
