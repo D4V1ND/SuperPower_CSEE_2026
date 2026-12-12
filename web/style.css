@@ -29,9 +29,9 @@ body { overflow: hidden; color: var(--text); font: 500 15px/1.5 var(--sans); -we
   background: radial-gradient(90% 70% at 50% 45%, var(--bg) 0%, transparent 70%), linear-gradient(160deg, var(--hero) 0%, var(--bg) 55%, var(--hero) 100%) fixed; }
 h1, h2, h3, .brand, .gh-title { font-family: var(--display); color: var(--head); }
 /* small-caps section label with the sage bullet, like the site's "• ABOUT" */
-.group-head, .sec-head, .dsec h3, .agent-head h2 { font-family: var(--display); color: var(--dim); font-size: 13px !important; font-weight: 600 !important;
-  letter-spacing: .15em !important; text-transform: uppercase; }
-.group-head::before, .sec-head::before, .dsec h3 > :first-child::before, .agent-head h2::before { content: ""; display: inline-block; width: 6px; height: 6px;
+.group-head, .sec-head, .dsec h3, .agent-head h2 { font-family: var(--display); color: var(--head); font-size: 15px !important; font-weight: 700 !important;
+  letter-spacing: .12em !important; text-transform: uppercase; }
+.group-head::before, .sec-head::before, .dsec h3 > :first-child::before, .agent-head h2::before { content: ""; display: inline-block; width: 7px; height: 7px;
   margin-right: 10px; border-radius: 50%; background: var(--sage); vertical-align: 2px; }
 button { font: inherit; color: inherit; }
 .muted { color: var(--dim); font-weight: 400; }
@@ -101,7 +101,7 @@ kbd { display: inline-block; min-width: 18px; margin-right: 3px; padding: 0 5px;
   border: 1px solid var(--line); border-radius: 16px; background: var(--card); box-shadow: var(--shadow); }
 .cols, .row { display: grid; grid-template-columns: 22px 112px minmax(96px, 1fr) minmax(130px, 1.4fr) 62px 52px 104px 132px;
   column-gap: 12px; align-items: center; padding: 0 20px; }
-.cols { flex: none; height: 40px; border-bottom: 1px solid var(--line); color: var(--faint); font: 600 12px var(--display); letter-spacing: .12em; text-transform: uppercase; }
+.cols { flex: none; height: 40px; border-bottom: 1px solid var(--line); color: var(--dim); font: 700 13px var(--display); letter-spacing: .12em; text-transform: uppercase; }
 .r { text-align: right; justify-self: end; }
 .cases { flex: 1; overflow-y: auto; outline: none; }
 .row { position: relative; height: 52px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; cursor: pointer; transition: background 120ms; }
