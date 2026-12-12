@@ -45,7 +45,7 @@ Something the Customer buys and puts into its products, such as an impeller.
 _Avoid_: component, material, item (Customers' own words for it)
 
 **Built-in Part**:
-A Part in the Bill of Materials that arrives already fitted inside another Part, so the Customer never orders, receives or stocks it on its own (Acme's magnets come inside ProRotor's Rotor Assembly). The Shortage Radar follows the Part it is built into. Accepted when the data proves it; otherwise a person decides.
+A Part in the Bill of Materials that arrives already fitted inside another Part, so the Customer never orders, receives or stocks it on its own (for example, magnets that come already fitted inside a supplier's rotor assembly). The Shortage Radar follows the Part it is built into. Accepted when the data proves it; otherwise a person decides.
 _Avoid_: phantom part, sub-component
 
 **Supplier**:
@@ -53,7 +53,7 @@ A company that sells Parts to the Customer.
 _Avoid_: vendor, creditor
 
 **Supplier Part Number**:
-The number a Supplier uses for a Part in its own documents, such as ProRotor's PR-IM-0312 for Acme's impeller. It is matched to the Part once: by proof such as a cross-reference table in a document, otherwise by a person.
+The number a Supplier uses for a Part in its own documents, such as a supplier's `R-7781` for the Customer's part `P-1001`. It is matched to the Part once: by proof such as a cross-reference table in a document, otherwise by a person.
 _Avoid_: alias, vendor material number
 
 **Agreed Terms**:
@@ -65,7 +65,7 @@ One Part on one purchase order, with quantity, price and dates. Chasing happens 
 _Avoid_: PO (when one line is meant), position, item
 
 **Cancellation Line**:
-An Order Line that cancels another line of the same order by repeating it with a negative quantity (Acme's old export marks it `LO`, the new one `cancelled`). It is never chased and never counted as open.
+An Order Line that cancels another line of the same order by repeating it with a negative quantity (one export may mark it with a code such as `STO`, a newer one `cancelled`). It is never chased and never counted as open.
 _Avoid_: reversal, storno, negative line
 
 **Order Confirmation**:

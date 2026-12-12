@@ -115,7 +115,7 @@ class Field(BaseModel):
     date_format: str | None  # strptime format, only for dates written as text
     decimal: str | None  # "." or ",", only for numbers written as text
     thousands: str | None  # thousands separator or null
-    id_template: str | None  # e.g. "SUP-{:04d}" when the IDs here are bare numbers
+    id_template: str | None  # e.g. "S-{:04d}" when the IDs here are bare numbers
     split: str | None  # separator, only for list fields
     values: list[Value] | None  # meaning of each raw value, only for enum fields
 
@@ -384,10 +384,10 @@ row; the evidence shows what happened, and what the Customer's OTHER tables say 
 
 Test every decision against this evidence, not against your own opinion:
 - Fix the Recipe where the evidence shows a mistake: a date or number format that rejects rows, an ID written
-  differently from the same IDs in other tables (then set id_template, e.g. "SUP-{:04d}" when other tables write
-  SUP-0019 for this table's 19), an enum value whose rows behave like a value with a known meaning elsewhere.
+  differently from the same IDs in other tables (then set id_template, e.g. "S-{:04d}" when other tables write
+  S-0019 for this table's 19), an enum value whose rows behave like a value with a known meaning elsewhere.
 - proven: for each enum value and each field where another column could also fit, one sentence of evidence with
-  numbers when the data proves your choice (e.g. "all 315 GL rows have a delivered_date, all 8 LO rows have none").
+  numbers when the data proves your choice (e.g. "all 120 ERL rows have a delivered_date, all 6 STO rows have none").
 - questions: when nothing in the data can prove a meaning, ask one short question with options instead of guessing.
   raw = the enum value asked about, or null when the question is which column fits (then options are column names).
   Leave the unproven value or field in the Recipe; it will not be used until a person answers.

@@ -2,11 +2,11 @@
 
 A supplier-chasing agent for manufacturers. Built for the Lio challenge "Keep the Line Running" at the CSEE x OpenAI Hackathon 2026. Acme Corporation is our pilot customer, not our product.
 
-> Status: spec. Nothing below is built yet. Sections marked **Owner** are the contract each person builds against.
+> Status: in progress. Built so far: portal sync, Recipes, Claims and the Shortage Radar (see [docs/architecture.md](docs/architecture.md)). The rest is spec. Sections marked **Owner** are the contract each person builds against.
 
 ## The problem
 
-Acme assembles electric coolant pumps in one plant and buys every part from a handful of suppliers on three continents. A pump ships complete, so a missing label stops the line as surely as a missing motor board.
+Every manufacturer that assembles its products from bought parts has the same risk: one missing part stops the line. Take Acme, our pilot: it assembles electric coolant pumps in one plant and buys every part from a handful of suppliers on three continents. A pump ships complete, so a missing label stops the line as surely as a missing motor board.
 
 Chasing suppliers is how a buyer keeps that from happening, and today it is manual:
 
@@ -15,7 +15,7 @@ Chasing suppliers is how a buyer keeps that from happening, and today it is manu
 - The answer comes back as free text or a PDF in Korean, Chinese, Polish or English. Somebody has to read it and update the system by hand.
 - Nobody tracks how many times a supplier has been asked, so a slip turns into a shortage before anyone escalates.
 
-The Acme data shows this at scale. Dozens of open order lines are promised later than requested, several have no confirmation on file, and the confirmations that do exist sometimes disagree with the ERP on date, price or drawing revision.
+Our pilot data from Acme shows this at scale. Dozens of open order lines are promised later than requested, several have no confirmation on file, and the confirmations that do exist sometimes disagree with the ERP on date, price or drawing revision.
 
 ## What the agent does
 
@@ -32,9 +32,9 @@ For every open order line the agent decides whether it needs chasing, chases, re
 6. **Decide.**
    - **Resolved.** The answer meets the need. Close the case and record the new facts.
    - **Chase again.** No answer, or a vague one. Follow up on a fixed cadence, up to the attempt limit.
-   - **Escalate.** The attempt limit is reached, or the answer means a shortage. Hand the case to the right Acme person, as the approval policy defines it, with a short brief.
+   - **Escalate.** The attempt limit is reached, or the answer means a shortage. Hand the case to the right person at the customer, as the customer's approval policy defines it, with a short brief.
 
-The agent acts on its own for routine chasing. It never agrees to a price, cancels an order or commits Acme to money. Those go to a human.
+The agent acts on its own for routine chasing. It never agrees to a price, cancels an order or commits the customer to money. Those go to a human.
 
 ### Case lifecycle
 
@@ -99,6 +99,8 @@ Every fact the agent states must point to an `Evidence` record. That is what the
 
 Turns every source into the generic records above, so agents never see raw CSVs, PDFs or emails.
 
+As built so far (sync, Recipes, Claims, Shortage Radar): see [docs/architecture.md](docs/architecture.md).
+
 - **Sources.** The portal API (`/api/v1/files`, `/api/v1/archive.zip`), CSV exports (two order formats), XLSX trackers, PDFs and scans, inbound email.
 - **Loader contract.** Each loader has two steps: `fetch()` gets raw bytes, `parse()` returns records. Loaders are registered in one explicit list and run in order; a later loader may read an earlier one's output.
 - **Extraction.** Text-based files are parsed in code. PDFs, scans and foreign-language documents go through an OpenAI vision/structured-output call that returns the target record type, with the source path kept as evidence.
@@ -127,7 +129,7 @@ Creates agents from a declarative spec and runs them. One shared loop, many agen
 - **Agents for this product.**
   - `chaser`: drafts the first email or a follow-up for one case.
   - `reply_reader`: turns an inbound email or attachment into `Message.parsed`.
-  - `escalator`: writes a short brief for the Acme owner when a case escalates.
+  - `escalator`: writes a short brief for the person at the customer who owns the case when it escalates.
   - `reviewer`: gates the three above.
 - **Guards.** Hard step cap per run, per-tool call counts, and a hook before each tool call that can block it and return the reason to the model.
 - **Tracing.** Every run logs its steps, tool calls, review decisions and cost, keyed by `case_id`.
@@ -163,7 +165,9 @@ The buyer's view of what the agent is doing, built on the FastAPI backend.
 - **3D plant view.** A view of the plant and inbound flows: parts as stock levels, shipments moving along their routes, cases glowing where a line is at risk.
 - **Rule.** Every number on screen comes from the store. No mock data.
 
-## Repository layout
+## Repository layout (planned)
+
+The code built so far (`sync.py`, `pipeline.py`, `radar.py`) still sits in the root.
 
 ```
 data_factory/   loaders, extraction, sync.py           (Davin)
