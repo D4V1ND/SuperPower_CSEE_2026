@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import traceback
@@ -32,6 +33,7 @@ from data_factory import backend
 
 from app import colleagues, places
 
+from data_factory import sync
 from data_factory.sync import data_path
 from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
@@ -77,11 +79,13 @@ def read_inbox_every(seconds: float) -> None:
             if out["stored"]:
                 print("inbox:", [(m["case_id"], m["category"], m["state"]) for m in out["stored"]], flush=True)
             if os.environ.get("ASK_COLLEAGUES", "1") != "0":
-                answered = colleagues.read_answers(tm.case_db, out["unmatched"], DATA_ROOT, apply_decision)
+                answered = colleagues.read_answers(tm.case_db, out["unmatched"], DATA_ROOT,
+                                                   lambda *a, tm=tm: apply_reply(tm, *a))
                 # ponytail: mail to colleagues skips the agent's mail review (it is built from the escalation, not
                 # written freely); route it through tm.outbox if that review should see internal mail too.
                 raw = getattr(tm.outbox, "inner", tm.outbox)
-                asked = colleagues.ask_open_escalations(tm.case_db, raw, tm.config["mail"]["sender"], DATA_ROOT)
+                asked = colleagues.ask_open(tm.case_db, raw, tm.config["mail"]["sender"], DATA_ROOT, claims=tm.claims_db,
+                                            signoff=tm.config["mail"]["signature"] or tm.config["mail"]["sender"])
                 if answered or asked:
                     print("colleagues:", {"asked": asked, "answered": answered}, flush=True)
             tm.case_db.execute("create table if not exists auto_run (case_id text primary key)")
@@ -284,6 +288,11 @@ def draft_of(con, case: dict) -> Optional[dict]:
     return dict(r) if r else None
 
 
+def _running_cases() -> set:
+    """Cases whose agent is working now. Nothing runs if the runner was never loaded."""
+    return getattr(sys.modules.get("agent_factory.runner"), "RUNNING", set())
+
+
 def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool, auto: bool = False) -> dict:
     part = case.get("part_id")
     r = ro.get(part) or {}
@@ -298,6 +307,7 @@ def summary(case: dict, sups, names, ro, stoppers, questions: int, draft: bool, 
         "open_questions": questions,
         "pending_draft": draft,
         "auto_run": auto,
+        "running": case["case_id"] in _running_cases(),
     }
 
 
@@ -392,17 +402,23 @@ def approve(case_id: str, body: dict = Body(default={})):
     draft = draft_of(con, cs.get_case(con, case_id))
     if not draft:
         raise HTTPException(404, "no draft waiting for approval")
-    from agent_factory.runner import make_manager
-    from toolkit.core import ToolContext, ToolError
-    from toolkit.tools.actions import approve_draft
-    tm = make_manager()
-    ctx = ToolContext(case_id=case_id, claims_db=tm.claims_db, case_db=tm.case_db, config=tm.config,
-                      now=tm.clock, outbox=tm.outbox)
+    from toolkit.core import ToolError
     try:
-        ref = approve_draft(ctx, draft["message_id"], _who(body))
+        ref = _approve(None, case_id, draft["message_id"], _who(body))
     except ToolError as e:
         raise HTTPException(409, e.message)
     return {"ok": True, "status": ref.status, "message_id": ref.message_id}
+
+
+def _approve(tm, case_id: str, message_id: str, who: str):
+    """Send a held draft; approve_draft re-runs the send-time checks (financial guard, sender, Supplier)."""
+    from agent_factory.runner import make_manager
+    from toolkit.core import ToolContext
+    from toolkit.tools.actions import approve_draft
+    tm = tm or make_manager()
+    ctx = ToolContext(case_id=case_id, claims_db=tm.claims_db, case_db=tm.case_db, config=tm.config,
+                      now=tm.clock, outbox=tm.outbox)
+    return approve_draft(ctx, message_id, who)
 
 
 def _take(con, case: dict, who: str, note: str) -> dict:
@@ -447,7 +463,11 @@ def decide(case_id: str, body: dict = Body(...)):
     e = con.execute("select * from escalation where escalation_id=?", (eid,)).fetchone() if eid else None
     if case["state"] != "awaiting_human" or not e:
         raise HTTPException(409, "this case has no open escalation")
-    opt = next((o for o in json.loads(e["options"] or "[]") if o.get("key") == body.get("option")), None)
+    own = str(body.get("answer") or "").strip()
+    if own:   # the person's own words instead of one of the agent's options
+        opt = {"key": "own_answer", "label": own[:1500], "consequence": "", "own": True}
+    else:
+        opt = next((o for o in json.loads(e["options"] or "[]") if o.get("key") == body.get("option")), None)
     if not opt:
         raise HTTPException(400, "unknown option")
     return apply_decision(con, case, e, opt, _who(body))
@@ -455,7 +475,7 @@ def decide(case_id: str, body: dict = Body(...)):
 
 def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
     """One option of an escalation, chosen by a person in the app or by email."""
-    case_id, note = case["case_id"], f"{who} chose: {opt['label']}"
+    case_id, note = case["case_id"], f"{who} {'answered' if opt.get('own') else 'chose'}: {opt['label']}"
     cs.audit_write(con, actor=f"human:{who}", case_id=case_id, tool="decide", decision=opt["key"], input={"option": opt})
     con.execute("update escalation set status='decided' where escalation_id=?", (e["escalation_id"],))
     con.commit()
@@ -463,7 +483,8 @@ def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
     if "close" in opt["key"]:
         return cs.transition(con, case_id, "closed", actor=f"human:{who}", outcome="resolved_by_human", note=note, tool="decide")
     q = cs.add_question(con, case_id, f"Escalation: {e['brief']}")
-    cs.answer_question(con, case_id, q["qid"], f"{opt['label']}. {opt.get('consequence') or ''}".strip())
+    cs.answer_question(con, case_id, q["qid"], f"The buyer's own instruction: {opt['label']}" if opt.get("own")
+                       else f"{opt['label']}. {opt.get('consequence') or ''}".strip())
     # A choice that authorizes looking for other Suppliers needs the agent that can: supplier_fallback finds known
     # alternatives and sends them RFQs, and still escalates before any order or switch.
     # ponytail: read from the option's key and label; give options an explicit "next bundle" if this misfires.
@@ -474,6 +495,44 @@ def apply_decision(con, case: dict, e, opt: dict, who: str) -> dict:
 
 
 ALT_SOURCING = re.compile(r"alternat|sourcing|other supplier|second source|backup supplier|\brfq\b|quot", re.I)
+
+
+def apply_reply(tm, con, case: dict, p: dict, text: str, who: str) -> Optional[str]:
+    """A colleague's emailed reply to what the case waits on (colleagues.pending). Returns what it did, or None when the
+    reply is unclear and the case waits for a person in the app."""
+    cid = case["case_id"]
+    if p["kind"] == "question":
+        if not text:
+            return None
+        cs.answer_question(con, cid, p["key"], text)
+        cs.audit_write(con, actor=f"human:{who}", case_id=cid, tool="answer_question", decision="answered",
+                       input={"qid": p["key"], "note": text})
+        if not any(q["status"] == "open" for q in cs.list_questions(con, cid)):
+            cs.transition(con, cid, "reply_received", actor=f"human:{who}", note=f"{who} answered", tool="colleague_answer")
+        return "answered"
+    k = colleagues.choice(text, p["options"])
+    if p["kind"] == "pause" and not k and text:   # free words on a pause are directions for the agent
+        k = "close" if re.match(r"\W*close\b", text, re.I) else "continue"
+    if not k:
+        return None
+    opt = next(o for o in p["options"] if o["key"] == k)
+    if p["kind"] == "escalation":
+        apply_decision(con, case, p["row"], opt, who)
+    elif k == "approve":
+        from toolkit.core import ToolError
+        try:
+            _approve(tm, cid, p["key"], who)
+        except ToolError as e:   # the send-time checks still apply; the draft waits in the app
+            return f"approve blocked: {e.message}"[:120]
+    elif k == "close":
+        cs.transition(con, cid, "closed", actor=f"human:{who}", outcome="resolved_by_human",
+                      note=f"{who} closed it by email", tool="colleague_answer")
+    else:   # rewrite a draft, or go on after a pause: the agent reads the words as an answered question next run
+        q = cs.add_question(con, cid, f"{p['title']}: {p['text'][:400]}")
+        cs.answer_question(con, cid, q["qid"], text)
+        cs.transition(con, cid, "reply_received", actor=f"human:{who}", note=f"{who} by email: {opt['label']}",
+                      tool="colleague_answer")
+    return k
 
 
 @app.post("/api/cases/{case_id}/close")
@@ -502,7 +561,9 @@ def answer_case_question(case_id: str, qid: str, body: dict = Body(...)):
 @app.post("/api/cases/{case_id}/run")
 def run_one(case_id: str):  # sync def: FastAPI runs it in its threadpool
     cs.get_case(cases_db(), case_id)
-    from agent_factory.runner import run_case
+    from agent_factory.runner import RUNNING, run_case
+    if case_id in RUNNING:
+        raise HTTPException(409, "the agent is already running on this case")
     return run_case(case_id)
 
 
@@ -568,14 +629,12 @@ def inbox(limit: int = 40):
         elif kind == "question":
             item["questions"] = [{"qid": q["qid"], "text": q["text"]} for q in cs.list_questions(con, c["case_id"]) if q["status"] == "open"]
         pa = c.get("pending_action") if isinstance(c.get("pending_action"), dict) else {}
+        item["asked"], item["note"] = colleagues.asked(con, c, DATA_ROOT), pa.get("escalation") or pa.get("reason")
         e = con.execute("select * from escalation where escalation_id=?", (pa.get("escalation_id"),)).fetchone() if pa.get("escalation_id") else None
         if e:   # a commitment or a Supplier switch waits here with the agent's brief; no draft is held
             e = dict(e)
             item["escalation"] = {"reason": e["reason"], "brief": e["brief"], "owner": e["owner"], "recommended": e["recommended"],
                                   "options": _json(e["options"]) or [], "flags": _json(e["flags"]) or []}
-            ask = con.execute("select supplier_id from message where idempotency_key=?", (f"{e['escalation_id']}:ask",)).fetchone()
-            who = {c["email"]: c for c in colleagues.contacts(DATA_ROOT)}.get(ask[0][len(colleagues.TAG):]) if ask else None
-            item["escalation"]["asked"] = f"{who['name']}, {who['role']}" if who else None
         needs.append(item)
     needs.sort(key=lambda n: (not n["line_stopper"], n["run_out_day"] or n["need_date"] or "9999", n["case_id"]))
 
@@ -659,6 +718,45 @@ def std_costs() -> dict[str, dict]:
 
 def _days(a, b) -> Optional[int]:
     return (date.fromisoformat(str(b)[:10]) - date.fromisoformat(str(a)[:10])).days if a and b else None
+
+
+SETTING_KEYS = ("agent_name", "signature", "DATA_API_URL", "LIO_TOKEN")
+SECRET_KEYS = ("LIO_TOKEN",)
+
+
+@app.get("/api/settings")
+def get_settings():
+    """What the Settings tab shows. A secret is never sent back, only whether one is saved."""
+    s = sync.settings()
+    return {"agent_name": s.get("agent_name") or "", "signature": s.get("signature") or "",
+            "sender": os.environ.get("MAIL_SENDER") or os.environ.get("SENDER_EMAIL") or os.environ.get("SMTP_USER") or "",
+            "DATA_API_URL": sync.env("DATA_API_URL") or sync.BASE, "LIO_TOKEN_set": bool(sync.env("LIO_TOKEN"))}
+
+
+@app.put("/api/settings")
+def put_settings(body: dict = Body(...)):
+    """Save the Settings tab. An empty secret keeps the saved one; the agent and the next data sync read them."""
+    s = sync.settings()
+    for k in SETTING_KEYS:
+        v = str(body.get(k) or "").strip()
+        if k in SECRET_KEYS and not v:
+            continue
+        if k == "DATA_API_URL" and v and not re.match(r"https?://", v):
+            raise HTTPException(400, "the data API address must start with http:// or https://")
+        s[k] = v
+    sync.SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    sync.SETTINGS.write_text(json.dumps(s, indent=2), encoding="utf-8")
+    return get_settings()
+
+
+@app.post("/api/settings/test")
+def test_settings():
+    """Ask the saved data API for its file list."""
+    try:
+        files = json.loads(sync.get(f"{(sync.env('DATA_API_URL') or sync.BASE).rstrip('/')}/api/v1/files", sync.env("LIO_TOKEN") or ""))["files"]
+    except Exception as e:   # any failure is the answer here: bad address, bad token, offline
+        return {"ok": False, "error": str(e)[:200]}
+    return {"ok": True, "files": len(files)}
 
 
 @app.get("/api/money")

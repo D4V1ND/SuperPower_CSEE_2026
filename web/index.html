@@ -39,20 +39,21 @@
 
     <section id="dash" class="dash" aria-label="Dashboard" inert>
       <nav class="dnav" role="tablist" aria-label="Dashboard sections" id="seg">
-        <button id="dash-close" class="back" aria-label="Close dashboard and return to the globe">
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Back to globe
+        <button id="dash-close" class="back" aria-label="Back to the globe" title="Back to the globe">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M2.5 9h13M9 2.5c-2.2 2-3.2 4.2-3.2 6.5s1 4.5 3.2 6.5M9 2.5c2.2 2 3.2 4.2 3.2 6.5s-1 4.5-3.2 6.5" stroke="currentColor" stroke-width="1.5"/></svg>
         </button>
-        <button data-tab="overview" class="view active" role="tab">Overview<span id="needs-n" class="badge" hidden></span></button>
-        <button data-tab="cases" class="view" role="tab">Cases</button>
+        <button data-tab="cases" class="view active" role="tab">Cases</button>
+        <button data-tab="overview" class="view" role="tab">Your tasks<span id="needs-n" class="badge" hidden></span></button>
         <button data-tab="places" class="view" role="tab">Locations</button>
         <button data-tab="money" class="view" role="tab">Money</button>
         <button data-tab="data" class="view" role="tab">Data</button>
+        <button data-tab="settings" class="view" role="tab">Settings</button>
       </nav>
 
       <div class="dash-main">
-        <div id="overview" class="pane overview">
+        <div id="overview" class="pane overview" hidden>
           <div class="ov-needs">
-            <h1 class="dash-title">Needs you</h1>
+            <h1 class="dash-title">Your tasks</h1>
             <p id="needs-sub" class="dash-sub"></p>
             <div id="needs" class="needs"></div>
           </div>
@@ -70,7 +71,7 @@
           </div>
         </div>
 
-        <section id="cases-pane" class="pane board" aria-label="Case board" hidden>
+        <section id="cases-pane" class="pane board" aria-label="Case board">
           <div class="board-head">
             <button id="filter" class="filter" hidden title="Clear supplier filter"></button>
           </div>
@@ -88,12 +89,14 @@
         <div id="detail" class="pane" hidden></div>
         <div id="money" class="pane" hidden></div>
         <div id="data" class="pane" hidden></div>
+        <div id="settings" class="pane" hidden></div>
       </div>
     </section>
 
     <aside id="dossier" class="dossier" aria-live="polite" hidden></aside>
   </main>
   <div id="toast" class="toast" role="status" hidden></div>
+  <div id="notes" class="notes" aria-live="polite"></div>
   <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -13,6 +13,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
+from data_factory import sync
 from data_factory.sync import data_path
 from collections import Counter
 from datetime import timedelta
@@ -43,7 +45,8 @@ def make_manager() -> ToolManager:
     cfg = load_config(os.environ.get("CUSTOMER", "acme"))
     sender = (os.environ.get("MAIL_SENDER") or os.environ.get("SENDER_EMAIL") or os.environ.get("SMTP_USER")
               or "procurement@example.invalid")
-    cfg["mail"] = {**cfg["mail"], "sender": sender}
+    saved = sync.settings()
+    cfg["mail"] = {**cfg["mail"], "sender": sender, "signature": saved.get("signature") or saved.get("agent_name") or ""}
     cfg["registered_senders"] = [s for s in cfg.get("registered_senders", []) if "@" in str(s)] or [sender]
     transport = SmtpImapTransport() if os.environ.get("SMTP_HOST") else DryRunTransport()
     return review.install(build_manager(claims, cs.connect(str(data_path("CASE_DB", "data/cases.sqlite"))),
@@ -157,7 +160,25 @@ def _ensure_followup(tm, case: dict) -> None:
         _escalate(tm, case["case_id"], f"no follow-up possible: {e.message}")
 
 
+RUNNING: set[str] = set()   # cases whose agent is working right now (the app shows Run agent as busy, and a second run is refused)
+_running_lock = threading.Lock()
+
+
 def _run(tm, case: dict, wake: str, log: SessionLog) -> dict:
+    """Run the case's agent unless it is already running on that case (a second press, Auto-run and Run cycle never overlap)."""
+    cid = case["case_id"]
+    with _running_lock:
+        if cid in RUNNING:
+            return {"case_id": cid, "skipped": True, "running": True, "state": case["state"], "human_reason": case["human_reason"]}
+        RUNNING.add(cid)
+    try:
+        return _run_now(tm, case, wake, log)
+    finally:
+        with _running_lock:
+            RUNNING.discard(cid)
+
+
+def _run_now(tm, case: dict, wake: str, log: SessionLog) -> dict:
     cid = case["case_id"]
     spec = spec_for(case["bundle"])
     before = (case["state"], len(_outbound(tm, cid)))

@@ -243,6 +243,35 @@ def test_auto_run_is_switched_per_case(env):
     assert c.get(f"/api/cases/{cid}").json()["case"]["auto_run"] is False
 
 
+def test_a_case_whose_agent_is_running_shows_running_and_refuses_a_second_run(env):
+    from agent_factory import runner
+    c, b, _ = env
+    cid = b["other"]
+    assert not next(x for x in c.get("/api/cases").json() if x["case_id"] == cid)["running"]
+    runner.RUNNING.add(cid)
+    try:
+        assert next(x for x in c.get("/api/cases").json() if x["case_id"] == cid)["running"]
+        assert c.get(f"/api/cases/{cid}").json()["case"]["running"]
+        assert c.post(f"/api/cases/{cid}/run").status_code == 409
+        assert runner._run(None, {"case_id": cid, "state": "opened", "human_reason": None}, "manual", None)["running"]
+    finally:
+        runner.RUNNING.discard(cid)
+
+
+def test_a_person_can_answer_an_escalation_in_their_own_words(env):
+    c, b, _ = env
+    con, cid = cs.connect(os.environ["CASE_DB"]), b["other"]
+    con.execute("insert into escalation(escalation_id, case_id, reason, brief, options, recommended, created_at) "
+                "values ('E-9', ?, 'policy_block', 'Date moved.', ?, 'approve_close', '2026-03-02T00:00:00Z')",
+                (cid, json.dumps([{"key": "approve_close", "label": "Accept and close", "consequence": "Date accepted."}])))
+    cs.transition(con, cid, "awaiting_human", actor="agent:a1", human_reason="escalation", note="needs a person",
+                  pending_action={"escalation_id": "E-9"})
+    assert c.post(f"/api/cases/{cid}/decide", json={"answer": "   "}).status_code == 400   # blank is not an answer
+    r = c.post(f"/api/cases/{cid}/decide", json={"answer": "Call the plant manager first, then split the order."})
+    assert r.json()["state"] == "reply_received"          # back to the agent, not closed
+    assert cs.list_questions(con, cid)[-1]["answer"] == "The buyer's own instruction: Call the plant manager first, then split the order."
+
+
 def test_escalations_are_emailed_to_the_right_colleague_and_their_reply_decides(env):
     c, b, m = env
     from app import colleagues as col
@@ -269,22 +298,63 @@ def test_escalations_are_emailed_to_the_right_colleague_and_their_reply_decides(
                                   {"key": "ask_more", "label": "Ask for air freight", "consequence": "Agent asks again."}])))
     cs.transition(con, cid, "awaiting_human", actor="agent:a1", human_reason="escalation", note="needs a person",
                   pending_action={"escalation_id": "E-1"})
-    mail = InMemoryTransport()
-    assert col.ask_open_escalations(con, mail, "agent@acme.test", root) == ["E-1"]
-    sent = mail.sent[0]
-    assert sent.to == "bo@x.test" and f"[CASE-{cid}]" in sent.subject and "1. Accept and close (recommended)" in sent.body
-    assert col.ask_open_escalations(con, mail, "agent@acme.test", root) == []   # asked once
+    mail, sid = InMemoryTransport(), b["stopper"]
+    apply = lambda *a: m.apply_reply(None, *a)
+    draft = col.pending(con, cs.get_case(con, sid))["key"]       # the fixture's stopper holds a draft for approval
+    assert col.ask_open(con, mail, "agent@acme.test", root) == [draft, "E-1"]
+    sent = next(x for x in mail.sent if x.to == "bo@x.test")
+    assert f"[CASE-{cid}]" in sent.subject and "(E-1)" in sent.subject and "1. Accept and close (recommended)" in sent.body
+    assert "Please confirm PO-100." in next(x for x in mail.sent if x.to == "ann@x.test").body   # the draft itself
+    assert col.ask_open(con, mail, "agent@acme.test", root) == []   # asked once
     card = next(n for n in c.get("/api/inbox").json()["needs"] if n["case_id"] == cid)
-    assert card["escalation"]["asked"] == "Bo Buyer, Senior Buyer (Cables)"
+    assert card["asked"] == "Bo Buyer, Senior Buyer (Cables)"
 
-    reply = {"message_id": "<r1>", "sender": "Bo Buyer <bo@x.test>", "subject": "Re: " + sent.subject,
-             "body": "1, fine by me.\n\nOn Mon, Supplier Chaser wrote:\n> 2. Ask for air freight"}
-    stranger = {**reply, "message_id": "<r2>", "sender": "eve@evil.test"}
-    assert col.read_answers(con, [reply, stranger, reply], root, m.apply_decision) == [
-        {"case_id": cid, "from": "Bo Buyer", "option": "approve_close"}]
+    def reply(to, body, n=[0]):
+        n[0] += 1
+        return {"message_id": f"<r{n[0]}>", "sender": f"Someone <{to.to}>", "subject": "Re: " + to.subject, "body": body}
+    r1 = reply(sent, "1, fine by me.\n\nOn Mon, Supplier Chaser wrote:\n> 2. Ask for air freight")
+    stranger = {**r1, "message_id": "<x>", "sender": "eve@evil.test"}
+    assert col.read_answers(con, [r1, stranger, r1], root, apply) == [
+        {"case_id": cid, "from": "Bo Buyer", "key": "E-1", "did": "approve_close"}]
     assert cs.get_case(con, cid)["state"] == "closed"
     thread = c.get(f"/api/cases/{cid}").json()["messages"]
     assert [(x["direction"], x["contact"]["name"]) for x in thread if x["contact"]] == [("out", "Bo Buyer"), ("in", "Bo Buyer")]
+
+    # a draft: "2" plus words sends it back to the agent to rewrite
+    ask_draft = mail.sent[0]
+    assert col.read_answers(con, [reply(ask_draft, "2. mention the partial delivery")], root, apply)[0]["did"] == "rewrite"
+    assert cs.get_case(con, sid)["state"] == "reply_received"
+    # the fixture's open question is asked next; the words answer it and hand the case back
+    cs.transition(con, sid, "awaiting_human", actor="agent:a1", human_reason="question", note="asks", pending_action={})
+    [qid] = col.ask_open(con, mail, "agent@acme.test", root)
+    assert col.read_answers(con, [reply(mail.sent[-1], "Yes, 450 is fine for now.")], root, apply)[0]["did"] == "answered"
+    assert cs.list_questions(con, sid)[0]["answer"] == "Yes, 450 is fine for now." and cs.get_case(con, sid)["state"] == "reply_received"
+    # a pause with no options: a stale reply to the old question does nothing, free words are directions
+    cs.transition(con, sid, "awaiting_human", actor="system", human_reason="escalation", note="stuck",
+                  pending_action={"escalation": "made no progress: all quotes declined"})
+    [pause] = col.ask_open(con, mail, "agent@acme.test", root)
+    assert pause.startswith("P") and "all quotes declined" in mail.sent[-1].body
+    old = {**reply(mail.sent[-2], "also 2"), "subject": "Re: " + mail.sent[-2].subject}
+    assert col.read_answers(con, [old], root, apply)[0]["did"] is None and cs.get_case(con, sid)["state"] == "awaiting_human"
+    assert col.read_answers(con, [reply(mail.sent[-1], "Ask Pune Diecast for a quote.")], root, apply)[0]["did"] == "continue"
+    assert cs.get_case(con, sid)["state"] == "reply_received"
+    assert cs.list_questions(con, sid)[-1]["answer"] == "Ask Pune Diecast for a quote."
+
+def test_settings_save_sign_off_and_keep_the_token_secret(env, tmp_path, monkeypatch):
+    c, b, m = env
+    from data_factory import sync
+    from toolkit.core import ToolContext
+    from toolkit.tools import actions
+    monkeypatch.setattr(sync, "SETTINGS", tmp_path / "settings.json")
+    assert c.put("/api/settings", json={"DATA_API_URL": "ftp://x"}).status_code == 400
+    r = c.put("/api/settings", json={"agent_name": "Ava", "signature": "Ava\nProcurement", "DATA_API_URL": "https://data.test",
+                                      "LIO_TOKEN": "secret-1"}).json()
+    assert r["LIO_TOKEN_set"] and "secret-1" not in json.dumps(r) and r["DATA_API_URL"] == "https://data.test"
+    c.put("/api/settings", json={"agent_name": "Ava", "signature": "", "DATA_API_URL": "https://data.test", "LIO_TOKEN": ""})
+    assert sync.env("LIO_TOKEN") == "secret-1" and sync.settings()["signature"] == ""   # empty token keeps the saved one
+    ctx = ToolContext("c1", config={"mail": {"sender": "a@x.test", "signature": "Ava\nProcurement"}})
+    assert actions._signoff(ctx) == "Ava\nProcurement"
+    assert actions._signoff(ToolContext("c1", config={"mail": {"sender": "a@x.test"}})) == "a@x.test"
 
 
 def test_sync_rebuilds_data_and_opens_cases_without_mail(env, monkeypatch):

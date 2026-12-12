@@ -405,8 +405,9 @@ export function enterDash() {
   if (!g) return;
   if (focusKey) unfocus();
   setHover(null);   // no spin impulse here: a whip spin on top of the fade read as the globe shaking
+  setTimeout(() => { if (document.body.classList.contains("dashing")) g.resetView?.(); }, 900);   // out of sight by then: back to the default view
 }
-export function leaveDash() {}
+export function leaveDash() { g?.resetView?.(); }
 export function home() { if (focusKey) unfocus(); }
 export const isZoomed = () => !!focusKey || !!g?.isZoomed?.();
 document.getElementById("place-search").addEventListener("input", () => renderPlaces());
