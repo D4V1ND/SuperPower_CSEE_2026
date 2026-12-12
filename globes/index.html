@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Globes</title>
+<style>
+  html, body { margin: 0; background: #07060a; color: #8a8594; font: 12px/1.4 ui-sans-serif, system-ui, sans-serif; }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 1px; background: #15121b; min-height: 100vh; }
+  figure { margin: 0; background: #07060a; display: flex; flex-direction: column; }
+  figure > div { aspect-ratio: 1; }
+  #route { background: radial-gradient(circle at 50% 50%, #1d1426, #0b080f 70%); }
+  figcaption { padding: 10px 14px; letter-spacing: .04em; }
+</style>
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }</script>
+</head>
+<body>
+<main>
+  <figure><div id="night"></div><figcaption>nightEarth</figcaption></figure>
+  <figure><div id="wire"></div><figcaption>wireEarth</figcaption></figure>
+  <figure><div id="day"></div><figcaption>dayEarth</figcaption></figure>
+  <figure><div id="route"></div><figcaption>routeGlobe</figcaption></figure>
+</main>
+<script type="module">
+  import { nightEarth, wireEarth, dayEarth, routeGlobe } from './globes.js';
+  nightEarth(document.getElementById('night'));
+  wireEarth(document.getElementById('wire'));
+  dayEarth(document.getElementById('day'));
+  routeGlobe(document.getElementById('route'));
+</script>
+</body>
+</html>
