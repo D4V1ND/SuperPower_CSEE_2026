@@ -34,8 +34,8 @@ SENDER = "procurement@acme.example"
 def make_demo_manager(claims_db=None, now=None):
     """(ToolManager, transport) over the synthetic fixture database and an in-memory case store."""
     from tests.toolkit.fixtures import NOW, build_fixture_db
-    os.environ["MAIL_SENDER"] = os.environ.get("MAIL_SENDER") or SENDER  # an empty value counts as unset
     cfg = load_config()
+    cfg["mail"]["sender"] = SENDER  # synthetic data: never the real sender from the environment or .env
     cfg["registered_senders"] = [SENDER]
     transport = DryRunTransport()
     tm = build_manager(claims_db or build_fixture_db(), cs.connect(), transport, cfg, clock=lambda: now or NOW)
