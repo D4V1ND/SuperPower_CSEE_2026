@@ -127,11 +127,14 @@ function announceNewCases(list) {   // a case that was not there on the last loo
   }
   seenCases = new Set(list.map((c) => c.case_id));
 }
+// Run agent only where the agent can work: not on a closed case, not while a person has to act, not while it is already running
+const runWhy = (c) => c.state === "closed" ? "This case is closed." : c.state === "awaiting_human" ? "Waiting for a person: decide or answer first." : c.running ? "The agent is running on this case." : "";
 function syncRunning(list) {   // Run agent is not pressable while the agent already works on the open case, whoever started it
   const c = ui.selected && list.find((x) => x.case_id === ui.selected);
   const b = document.querySelector('#detail [data-act="run"]');
   if (!c || !b || b.dataset.busy) return;
-  b.disabled = c.state === "closed" || !!c.running;
+  const why = runWhy(c);
+  b.disabled = !!why; b.title = why;
   b.textContent = c.running ? "Running…" : "Run agent";
 }
 async function loadCases() {
@@ -317,7 +320,7 @@ function renderDetail(d) {
         ${c.next_check_at ? `<span class="muted">next check ${fmtTime(c.next_check_at)}</span>` : ""}
         ${c.need_date ? `<span class="muted">needed by ${fmtDate(c.need_date)}</span>` : ""}</div>
       <div class="controls">
-        <button class="btn primary" data-act="run" ${closed || c.running ? "disabled" : ""}>${c.running ? "Running…" : "Run agent"}</button>
+        <button class="btn primary" data-act="run" ${runWhy(c) ? `disabled title="${esc(runWhy(c))}"` : ""}>${c.running ? "Running…" : "Run agent"}</button>
         <button class="btn" data-act="takeover" ${closed || c.state === "awaiting_human" ? "disabled" : ""}>Take over</button>
         <button class="btn ghost" data-act="close" ${closed ? "disabled" : ""}>Close case</button>
         <label class="auto" title="On: the agent runs this case by itself whenever it has something to do (new case or a Supplier reply). It still stops for your approval or decision.">
