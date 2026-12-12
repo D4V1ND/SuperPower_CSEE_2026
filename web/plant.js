@@ -4,7 +4,7 @@
 // panel on the right shows that location's overview. Esc or the close button flies back out.
 import * as THREE from "three";
 import { routeGlobe, latLon } from "../globes/globes.js";
-import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink } from "./app.js";
+import { api, filterSupplier, openCase, getCases, runOutRisk, daysTo, srcLink, showTab } from "./app.js";
 
 const RISK = { high: "#ff7262", medium: "#f6bb5c", low: "#e6dcee", none: "#6f6779" }; // same values as style.css
 const ACCENT = "#ffcda7", SHIP = "#c9b3ff", PORT = "#aaa2b3";
@@ -424,8 +424,22 @@ function renderParts({ parts: list, hint }) {
   }).join("");
 }
 
+let noGlobe = null;  // why the globe cannot draw in this browser; then the sidebar is the app
+
+function globeUnavailable(why) {
+  noGlobe = why;
+  const empty = document.getElementById("plant-empty");
+  empty.hidden = false;
+  empty.innerHTML = `<b>The globe needs WebGL</b><span>This browser could not start it (${esc(why)}). ` +
+    `Cases and data work from the sidebar. In Chrome, turn on hardware acceleration in Settings, System.</span>`;
+  showTab("cases");
+}
+
 export async function show() {
-  if (!g) init();
+  if (noGlobe) return;
+  if (!g) {
+    try { init(); } catch (e) { globeUnavailable(e.message); return; }
+  }
   try {
     const [p, pt] = await Promise.all([api("/api/plant"), api("/api/parts")]);
     data = p; parts = pt.parts || []; data.partsHint = pt.hint;

@@ -357,7 +357,7 @@ def ai(instructions, content, schema):
     from openai import OpenAI
     key = sync.env("OPENAI_API_KEY") or sys.exit("No OPENAI_API_KEY in .env")
     client = OpenAI(api_key=key)
-    return client.responses.parse(model=sync.env("OPENAI_DATA_MODEL") or "gpt-5", instructions=instructions,
+    return client.responses.parse(model=sync.env("OPENAI_DATA_MODEL") or "gpt-5.6-terra", instructions=instructions,
                                   input=content, text_format=schema).output_parsed
 
 
