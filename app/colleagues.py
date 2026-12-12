@@ -152,7 +152,8 @@ def ask_open(con, outbox, sender: str, root: Path, claims=None, now=None,
                    + "\n\nPlease reply with the number of your choice, for example: 1. Add a comment after it if you like.")
         else:
             how = "Please reply with your answer. The agent continues with it."
-        body = (f"Hello {re.sub(r'^(Dr|Prof)\.\s*', '', who['name']).split()[0]},\n\n{_about(case, claims)}\n\n{p['text']}\n\n{how}"
+        first = re.sub(r"^(Dr|Prof)\.\s*", "", who["name"]).split()[0]   # a regex with backslashes cannot sit inside an f-string before Python 3.12
+        body = (f"Hello {first},\n\n{_about(case, claims)}\n\n{p['text']}\n\n{how}"
                 f"\n\nThank you,\n{signoff}")
         mid = outbox.send(OutboundMail(sender=sender, to=who["email"], subject=subject, body=body,
                                        thread_id=f"CASE-{cid}", headers={"X-Case-Id": cid}))
