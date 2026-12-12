@@ -419,6 +419,44 @@ function priceLine(steps, today) {
     <polyline points="${pts.map((p) => p.map((v) => v.toFixed(1)).join(",")).join(" ")}"/></svg>`;
 }
 
+async function loadSettings() {
+  const box = $("#settings");
+  let s;
+  try { s = await api("/api/settings"); } catch (e) {
+    box.innerHTML = `<div class="state-msg"><b>Could not load the settings</b><span>${esc(e.message)}</span></div>`; return;
+  }
+  box.innerHTML = `<header class="d-head"><div class="crumbs">How the agent signs and where its data comes from</div><h2>Settings</h2></header>
+    <form class="settings">
+      <section class="mtile"><h3>Personal</h3>
+        <label>Agent name<input name="agent_name" value="${esc(s.agent_name)}" placeholder="Supplier Chaser" autocomplete="off">
+          <small>How the agent signs its emails to your colleagues.</small></label>
+        <label>Signature<textarea name="signature" rows="4" placeholder="${esc(s.agent_name || s.sender || "Your name\nProcurement, Your Company")}">${esc(s.signature)}</textarea>
+          <small>The lines under “Kind regards,” in every email to Suppliers. Empty: the agent name, else the sending address.</small></label>
+        <div class="ro">Sends from <b>${esc(s.sender || "no address set")}</b></div>
+      </section>
+      <section class="mtile"><h3>Integrations</h3>
+        <label>Data API address<input name="DATA_API_URL" type="url" value="${esc(s.DATA_API_URL)}" autocomplete="off" required>
+          <small>Where your orders, stock and Supplier files come from. The app reads <code>/api/v1/files</code> there and refreshes every few minutes.</small></label>
+        <label>API token<input name="LIO_TOKEN" type="password" placeholder="${s.LIO_TOKEN_set ? "Saved. Leave empty to keep it" : "Not set"}" autocomplete="new-password">
+          <small>Sent as a Bearer token. It is stored on this computer and never shown again.</small></label>
+        <div class="srow"><button type="button" class="btn" data-do="test">Test connection</button><span class="muted" id="test-out" role="status"></span></div>
+      </section>
+      <div class="srow"><button class="btn primary">Save settings</button></div>
+    </form>`;
+  const form = box.querySelector("form");
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try { await api("/api/settings", { method: "PUT", body: JSON.stringify(Object.fromEntries(new FormData(form))) }); }
+    catch (e) { toast(e.message, true); return; }
+    toast("Settings saved. The next email and data refresh use them."); loadSettings();
+  });
+  form.querySelector("[data-do=test]").addEventListener("click", async () => {
+    const out = $("#test-out"); out.textContent = "Testing the saved settings…";
+    const r = await api("/api/settings/test", { method: "POST" }).catch((e) => ({ ok: false, error: e.message }));
+    out.textContent = r.ok ? `Connected: ${r.files} files` : `Failed: ${r.error}`;
+  });
+}
+
 async function loadMoney() {
   const box = $("#money");
   box.innerHTML = detailSkeleton();
@@ -515,9 +553,10 @@ export function showTab(name) {
   const section = name === "detail" ? "cases" : name;
   const tabs = [...document.querySelectorAll(".view")];
   tabs.forEach((t) => t.classList.toggle("active", t.dataset.tab === section));
-  for (const p of ["overview", "places", "cases-pane", "detail", "money", "data"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
+  for (const p of ["overview", "places", "cases-pane", "detail", "money", "data", "settings"]) $("#" + p).hidden = p !== (name === "cases" ? "cases-pane" : name);
   if (name === "data") loadData();
   if (name === "money") loadMoney();
+  if (name === "settings") loadSettings();
   setDash(true);
 }
 $("#menu").addEventListener("click", () => (dashOpen() ? setDash(false) : showTab(ui.tab === "detail" && !ui.selected ? "overview" : ui.tab)));

@@ -33,6 +33,7 @@ from data_factory import backend
 
 from app import colleagues, places
 
+from data_factory import sync
 from data_factory.sync import data_path
 from toolkit import casestore as cs
 from toolkit.data import has_table, jlist, query
@@ -83,7 +84,8 @@ def read_inbox_every(seconds: float) -> None:
                 # ponytail: mail to colleagues skips the agent's mail review (it is built from the escalation, not
                 # written freely); route it through tm.outbox if that review should see internal mail too.
                 raw = getattr(tm.outbox, "inner", tm.outbox)
-                asked = colleagues.ask_open_escalations(tm.case_db, raw, tm.config["mail"]["sender"], DATA_ROOT)
+                asked = colleagues.ask_open_escalations(tm.case_db, raw, tm.config["mail"]["sender"], DATA_ROOT,
+                                                        signoff=tm.config["mail"]["signature"] or tm.config["mail"]["sender"])
                 if answered or asked:
                     print("colleagues:", {"asked": asked, "answered": answered}, flush=True)
             tm.case_db.execute("create table if not exists auto_run (case_id text primary key)")
@@ -637,6 +639,45 @@ def std_costs() -> dict[str, dict]:
 
 def _days(a, b) -> Optional[int]:
     return (date.fromisoformat(str(b)[:10]) - date.fromisoformat(str(a)[:10])).days if a and b else None
+
+
+SETTING_KEYS = ("agent_name", "signature", "DATA_API_URL", "LIO_TOKEN")
+SECRET_KEYS = ("LIO_TOKEN",)
+
+
+@app.get("/api/settings")
+def get_settings():
+    """What the Settings tab shows. A secret is never sent back, only whether one is saved."""
+    s = sync.settings()
+    return {"agent_name": s.get("agent_name") or "", "signature": s.get("signature") or "",
+            "sender": os.environ.get("MAIL_SENDER") or os.environ.get("SENDER_EMAIL") or os.environ.get("SMTP_USER") or "",
+            "DATA_API_URL": sync.env("DATA_API_URL") or sync.BASE, "LIO_TOKEN_set": bool(sync.env("LIO_TOKEN"))}
+
+
+@app.put("/api/settings")
+def put_settings(body: dict = Body(...)):
+    """Save the Settings tab. An empty secret keeps the saved one; the agent and the next data sync read them."""
+    s = sync.settings()
+    for k in SETTING_KEYS:
+        v = str(body.get(k) or "").strip()
+        if k in SECRET_KEYS and not v:
+            continue
+        if k == "DATA_API_URL" and v and not re.match(r"https?://", v):
+            raise HTTPException(400, "the data API address must start with http:// or https://")
+        s[k] = v
+    sync.SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    sync.SETTINGS.write_text(json.dumps(s, indent=2), encoding="utf-8")
+    return get_settings()
+
+
+@app.post("/api/settings/test")
+def test_settings():
+    """Ask the saved data API for its file list."""
+    try:
+        files = json.loads(sync.get(f"{(sync.env('DATA_API_URL') or sync.BASE).rstrip('/')}/api/v1/files", sync.env("LIO_TOKEN") or ""))["files"]
+    except Exception as e:   # any failure is the answer here: bad address, bad token, offline
+        return {"ok": False, "error": str(e)[:200]}
+    return {"ok": True, "files": len(files)}
 
 
 @app.get("/api/money")

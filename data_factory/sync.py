@@ -25,8 +25,20 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 
 
+SETTINGS = DATA / "settings.json"   # what a person saved on the Settings tab (git-ignored with data/)
+
+
+def settings():
+    try:
+        return json.loads(SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
 def env(name):
-    """A setting from the environment, else from .env in the repo root, else None."""
+    """A setting saved on the Settings tab, else the environment, else .env in the repo root, else None."""
+    if settings().get(name):
+        return settings()[name]
     if os.environ.get(name):
         return os.environ[name]
     path = ROOT / ".env"
@@ -57,9 +69,9 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def sync(base=BASE, data=DATA, tok=None):
+def sync(base=None, data=DATA, tok=None):
     """Bring data/portal/ in line with the portal; return the list of changes it logged."""
-    tok = tok or token()
+    base, tok = (base or env("DATA_API_URL") or BASE).rstrip("/"), tok or token()
     mirror = (data / "portal").resolve()
     now = datetime.now().astimezone()
     old_dir = data / "portal-history" / now.strftime("%Y-%m-%dT%H%M%S.%f")

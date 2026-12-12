@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from data_factory import sync
 from data_factory.sync import data_path
 from collections import Counter
 from datetime import timedelta
@@ -43,7 +44,8 @@ def make_manager() -> ToolManager:
     cfg = load_config(os.environ.get("CUSTOMER", "acme"))
     sender = (os.environ.get("MAIL_SENDER") or os.environ.get("SENDER_EMAIL") or os.environ.get("SMTP_USER")
               or "procurement@example.invalid")
-    cfg["mail"] = {**cfg["mail"], "sender": sender}
+    saved = sync.settings()
+    cfg["mail"] = {**cfg["mail"], "sender": sender, "signature": saved.get("signature") or saved.get("agent_name") or ""}
     cfg["registered_senders"] = [s for s in cfg.get("registered_senders", []) if "@" in str(s)] or [sender]
     transport = SmtpImapTransport() if os.environ.get("SMTP_HOST") else DryRunTransport()
     return review.install(build_manager(claims, cs.connect(str(data_path("CASE_DB", "data/cases.sqlite"))),
