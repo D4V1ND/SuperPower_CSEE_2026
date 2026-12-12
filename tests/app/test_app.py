@@ -279,3 +279,20 @@ def test_escalations_are_emailed_to_the_right_colleague_and_their_reply_decides(
     assert cs.get_case(con, cid)["state"] == "closed"
     thread = c.get(f"/api/cases/{cid}").json()["messages"]
     assert [(x["direction"], x["contact"]["name"]) for x in thread if x["contact"]] == [("out", "Bo Buyer"), ("in", "Bo Buyer")]
+
+
+def test_settings_save_sign_off_and_keep_the_token_secret(env, tmp_path, monkeypatch):
+    c, b, m = env
+    from data_factory import sync
+    from toolkit.core import ToolContext
+    from toolkit.tools import actions
+    monkeypatch.setattr(sync, "SETTINGS", tmp_path / "settings.json")
+    assert c.put("/api/settings", json={"DATA_API_URL": "ftp://x"}).status_code == 400
+    r = c.put("/api/settings", json={"agent_name": "Ava", "signature": "Ava\nProcurement", "DATA_API_URL": "https://data.test",
+                                      "LIO_TOKEN": "secret-1"}).json()
+    assert r["LIO_TOKEN_set"] and "secret-1" not in json.dumps(r) and r["DATA_API_URL"] == "https://data.test"
+    c.put("/api/settings", json={"agent_name": "Ava", "signature": "", "DATA_API_URL": "https://data.test", "LIO_TOKEN": ""})
+    assert sync.env("LIO_TOKEN") == "secret-1" and sync.settings()["signature"] == ""   # empty token keeps the saved one
+    ctx = ToolContext("c1", config={"mail": {"sender": "a@x.test", "signature": "Ava\nProcurement"}})
+    assert actions._signoff(ctx) == "Ava\nProcurement"
+    assert actions._signoff(ToolContext("c1", config={"mail": {"sender": "a@x.test"}})) == "a@x.test"

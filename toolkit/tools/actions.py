@@ -216,6 +216,11 @@ def _supplier(ctx: ToolContext, supplier_id: str) -> dict:
     return dict(row)
 
 
+def _signoff(ctx: ToolContext) -> str:
+    """The lines under "Kind regards,": the signature saved in Settings, else the sending address."""
+    return ((ctx.config or {}).get("mail") or {}).get("signature") or _sender(ctx)
+
+
 def _sender(ctx: ToolContext) -> str:
     s = ((ctx.config or {}).get("mail") or {}).get("sender") or ""
     if not s or s.startswith("${"):
@@ -333,7 +338,7 @@ def _prepare(ctx: ToolContext, case: dict, sup: dict, template: str, facts: Emai
     _financial_guard(ctx, case, template, facts, [note, body_override])
     extra = _extra(ctx, case)
     extra.update({k: v for k, v in facts.values.items()})
-    return render(template, _lang(sup), facts, evidence, case["case_id"], _sender(ctx), note, extra, body_override)
+    return render(template, _lang(sup), facts, evidence, case["case_id"], _signoff(ctx), note, extra, body_override)
 
 
 @tool(layer="action", side_effect="write", approval="none")
@@ -479,7 +484,7 @@ def send_rfq(ctx: ToolContext, case_id: str, candidate_supplier_ids: list[str], 
         extra.update(facts.values)
         extra["deadline"] = str(ctx.now().date() + timedelta(days=3))
         facts = facts.model_copy(update={"deadline": date.fromisoformat(extra["deadline"])})
-        subject, body, _l, _c = render("rfq", _lang(sup), facts, evidence, case_id, _sender(ctx), None, extra)
+        subject, body, _l, _c = render("rfq", _lang(sup), facts, evidence, case_id, _signoff(ctx), None, extra)
         state = cs.get_case(con, case_id)
         ref = _deliver(ctx, state, sup, template="rfq", subject=subject, body=body, key=key,
                        to_state="sourcing" if state["state"] != "sourcing" else None, tool_name="send_rfq")

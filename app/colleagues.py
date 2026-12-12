@@ -76,7 +76,7 @@ def pick(root: Path, part_id: str | None, owner: str | None) -> dict | None:
     return (buyer if owner != "head_of_procurement" else None) or head or buyer
 
 
-def ask_open_escalations(con, outbox, sender: str, root: Path, now=None) -> list[str]:
+def ask_open_escalations(con, outbox, sender: str, root: Path, now=None, signoff: str = "Supplier Chaser (procurement agent)") -> list[str]:
     """Email every open escalation that has not been sent to a colleague yet. Returns the escalation ids asked."""
     asked = []
     for e in con.execute("SELECT e.* FROM escalation e JOIN \"case\" c USING (case_id) WHERE e.status='open' "
@@ -95,7 +95,7 @@ def ask_open_escalations(con, outbox, sender: str, root: Path, now=None) -> list
                 + "\n".join(f"{i}. {o['label']}{' (recommended)' if o['key'] == e['recommended'] else ''}: {o.get('consequence') or ''}"
                             for i, o in enumerate(opts, 1))
                 + "\n\nPlease reply with the number of your choice, for example: 1. You can add a comment.\n\n"
-                  "Thank you,\nSupplier Chaser (procurement agent)")
+                  f"Thank you,\n{signoff}")
         mid = outbox.send(OutboundMail(sender=sender, to=who["email"], subject=subject, body=body,
                                        thread_id=f"CASE-{case['case_id']}", headers={"X-Case-Id": case["case_id"]}))
         cs.add_message(con, case_id=case["case_id"], direction="out", supplier_id=TAG + who["email"], status=STATUS,
