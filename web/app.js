@@ -515,13 +515,39 @@ async function loadMoney() {
 }
 
 // ---- top bar -------------------------------------------------------------
+// the top-right ticker rolls through the latest automated tasks, one line at a time
+const tick = { items: [], i: 0, timer: null, paused: false };
+const tickKey = (e) => `${e.ts}|${e.tool}|${e.case_id}`;
+function tickHtml(e, n, total) {
+  const what = TOOL_WORDS[e.tool] || sentence(label(e.tool || e.decision || "event"));
+  return `<span class="k">${esc(what)}</span>${e.case_id ? `<span class="cid">${esc(e.case_id)}</span>` : ""}` +
+    `<span class="muted">${esc(whoSaid(e.actor))} · ${ago(e.ts)}</span>${total > 1 ? `<span class="n">${n}/${total}</span>` : ""}`;
+}
+function showTick(i, animate) {
+  const stage = $("#ticker .stage");
+  if (!stage || !tick.items.length) return;
+  tick.i = (i + tick.items.length) % tick.items.length;
+  const e = tick.items[tick.i], line = document.createElement("span");
+  line.className = "line"; line.dataset.case = e.case_id || ""; line.innerHTML = tickHtml(e, tick.i + 1, tick.items.length);
+  const old = [...stage.children];
+  stage.appendChild(line);
+  if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) { old.forEach((o) => o.remove()); return; }
+  line.classList.add("in");
+  old.forEach((o) => { o.classList.add("out"); o.addEventListener("animationend", () => o.remove(), { once: true }); });
+}
 async function loadEvents() {
-  const ev = await api("/api/events?limit=12");
-  const e = ev[0];
-  $("#ticker").innerHTML = e ? `<i class="pulse"></i><span class="k">${esc(sentence(e.tool || e.decision))}</span>
-    ${e.case_id ? `<span>${esc(e.case_id)}</span>` : ""}<span class="muted">${esc(String(e.actor).split(":")[0])} · ${ago(e.ts)}</span>`
-    : `<span class="muted">No agent activity yet</span>`;
-  $("#ticker").title = ev.map((x) => `${fmtTime(x.ts)}  ${label(x.tool)} ${x.case_id || ""} (${x.actor})`).join("\n");
+  const ev = await api("/api/events?limit=20");
+  const items = ev.filter((e) => !/^allowed:/.test(e.decision || "") && !LOOKUP.test(e.tool || "")).slice(0, 8);
+  const t = $("#ticker");
+  t.title = items.map((x) => `${fmtTime(x.ts)}  ${TOOL_WORDS[x.tool] || label(x.tool)}  ${x.case_id || ""}  (${whoSaid(x.actor)})`).join("\n");
+  if (!items.length) { clearInterval(tick.timer); tick.timer = null; t.classList.remove("live"); t.innerHTML = `<span class="muted">No agent activity yet</span>`; return; }
+  const same = items.length === tick.items.length && items.every((e, k) => tickKey(e) === tickKey(tick.items[k]));
+  const fresh = tick.items.length && tickKey(items[0]) !== tickKey(tick.items[0]);
+  tick.items = items;
+  if (!t.querySelector(".stage")) { t.classList.add("live"); t.innerHTML = `<span class="stage"></span>`; showTick(0, false); }
+  else if (fresh) showTick(0, true);                       // something new happened: show it now
+  else if (!same) showTick(tick.i, false);                 // times moved on: refresh the line in place
+  if (!tick.timer) tick.timer = setInterval(() => { if (!tick.paused && !document.hidden) showTick(tick.i + 1, true); }, 3600);
 }
 
 $("#run").addEventListener("click", (e) => busy(e.target, async () => {
@@ -563,6 +589,9 @@ $("#home").addEventListener("click", async () => {   // home: back to the globe;
   setDash(false); plant().then((m) => m.home()).catch(() => {});
 });
 $("#needs-pill").addEventListener("click", () => showTab("overview"));
+$("#ticker").addEventListener("mouseenter", () => (tick.paused = true));
+$("#ticker").addEventListener("mouseleave", () => (tick.paused = false));
+$("#ticker").addEventListener("click", (e) => { const id = e.target.closest(".line")?.dataset.case; if (id) openCase(id); });
 document.querySelectorAll(".view").forEach((t) => t.addEventListener("click", () => showTab(t.dataset.tab)));
 
 // ---- inbox: what the agent needs from the person, and what it did --------
